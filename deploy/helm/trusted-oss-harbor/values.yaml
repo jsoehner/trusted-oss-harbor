@@ -75,6 +75,7 @@ proxy:
   service:
     type: ClusterIP
     port: 8000
+    nodePort: null
     trafficDistribution: PreferClose
   autoscaling:
     enabled: true
@@ -192,9 +193,11 @@ scheduler:
 
 valkey:
   enabled: true
-  image: valkey/valkey:8-alpine
+  image: docker.io/valkey/valkey:8-alpine
   replicas: 3
   sentinelMasterName: mymaster
+  persistence:
+    enabled: true
   storageSize: 10Gi
   storageClassName: ""
   pdb:
@@ -211,7 +214,9 @@ valkey:
 clamav:
   enabled: true
   replicaCount: 2
-  image: clamav/clamav:1.4
+  image: docker.io/clamav/clamav:1.4
+  memoryBackedDb: false
+  dbSizeLimit: 1Gi
   service:
     port: 3310
     trafficDistribution: PreferClose

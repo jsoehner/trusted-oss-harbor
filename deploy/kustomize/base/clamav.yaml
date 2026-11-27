@@ -19,6 +19,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 100
         runAsGroup: 101
+        fsGroup: 101
         seccompProfile:
           type: RuntimeDefault
       topologySpreadConstraints:
@@ -30,7 +31,7 @@ spec:
               app.kubernetes.io/component: clamav
       containers:
         - name: clamav
-          image: clamav/clamav:1.4
+          image: docker.io/clamav/clamav:1.4
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

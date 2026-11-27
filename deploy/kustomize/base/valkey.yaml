@@ -50,6 +50,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 999
         runAsGroup: 999
+        fsGroup: 999
         seccompProfile:
           type: RuntimeDefault
       topologySpreadConstraints:
@@ -61,7 +62,7 @@ spec:
               app.kubernetes.io/component: valkey
       containers:
         - name: valkey
-          image: valkey/valkey:8-alpine
+          image: docker.io/valkey/valkey:8-alpine
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -106,7 +107,7 @@ spec:
             - name: tmp
               mountPath: /tmp
         - name: sentinel
-          image: valkey/valkey:8-alpine
+          image: docker.io/valkey/valkey:8-alpine
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -1,0 +1,123 @@
+global:
+  imagePullPolicy: Always
+  topology:
+    region: staging-homelab
+    zoneAwareRouting: false
+    spreadAcrossZones: false
+
+storage:
+  backend: filesystem
+  pvc:
+    enabled: false
+
+proxy:
+  enabled: true
+  replicaCount: 1
+  service:
+    type: NodePort
+    port: 8000
+    nodePort: 30080
+  autoscaling:
+    enabled: false
+  pdb:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+scanner:
+  enabled: true
+  replicaCount: 1
+  autoscaling:
+    enabled: false
+  pdb:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+signer:
+  enabled: true
+  replicaCount: 1
+  autoscaling:
+    enabled: false
+  pdb:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 1Gi
+
+worker:
+  enabled: true
+  replicaCount: 1
+  concurrency: 2
+  autoscaling:
+    enabled: false
+  pdb:
+    enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+scheduler:
+  enabled: true
+  mode: deployment
+  replicaCount: 1
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+valkey:
+  enabled: true
+  replicas: 1
+  persistence:
+    enabled: false
+  pdb:
+    enabled: false
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+clamav:
+  enabled: true
+  replicaCount: 1
+  memoryBackedDb: true
+  dbSizeLimit: 1Gi
+  autoscaling:
+    enabled: false
+  pdb:
+    enabled: false
+  resources:
+    requests:
+      cpu: 250m
+      memory: 1Gi
+    limits:
+      cpu: "2"
+      memory: 2560Mi
+
+networkPolicies:
+  enabled: true

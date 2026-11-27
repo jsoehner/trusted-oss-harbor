@@ -23,6 +23,7 @@ spec:
         runAsNonRoot: true
         runAsUser: 100
         runAsGroup: 101
+        fsGroup: 101
         seccompProfile:
           type: RuntimeDefault
       {{- include "trusted-oss.topologySpread" (list "clamav" .) | nindent 6 }}
@@ -40,7 +41,7 @@ spec:
           startupProbe:
             tcpSocket:
               port: clamd
-            failureThreshold: 30
+            failureThreshold: 60
             periodSeconds: 5
           readinessProbe:
             tcpSocket:
@@ -57,7 +58,13 @@ spec:
               mountPath: /var/lib/clamav
       volumes:
         - name: clamav-db
+          {{- if .Values.clamav.memoryBackedDb }}
+          emptyDir:
+            medium: Memory
+            sizeLimit: {{ .Values.clamav.dbSizeLimit | default "1Gi" }}
+          {{- else }}
           emptyDir: {}
+          {{- end }}
 ---
 apiVersion: v1
 kind: Service

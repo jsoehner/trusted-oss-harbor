@@ -105,6 +105,7 @@ spec:
               mountPath: /data
             - name: tmp
               mountPath: /tmp
+        {{- if ge (int .Values.valkey.replicas) 3 }}
         - name: sentinel
           image: {{ .Values.valkey.image }}
           securityContext:
@@ -141,9 +142,15 @@ spec:
           volumeMounts:
             - name: tmp
               mountPath: /tmp
+        {{- end }}
       volumes:
+        {{- if not .Values.valkey.persistence.enabled }}
+        - name: valkey-data
+          emptyDir: {}
+        {{- end }}
         - name: tmp
           emptyDir: {}
+  {{- if .Values.valkey.persistence.enabled }}
   volumeClaimTemplates:
     - metadata:
         name: valkey-data
@@ -155,6 +162,7 @@ spec:
         resources:
           requests:
             storage: {{ .Values.valkey.storageSize }}
+  {{- end }}
 {{- if .Values.valkey.pdb.enabled }}
 ---
 apiVersion: policy/v1

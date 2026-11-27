@@ -7,7 +7,7 @@ name: trusted-oss-harbor-microservices
 
 services:
   clamav:
-    image: clamav/clamav:1.4
+    image: docker.io/clamav/clamav:1.4
     restart: unless-stopped
     volumes:
       - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/scanners/clamav:/var/lib/clamav
@@ -25,7 +25,7 @@ services:
       - oss-trust-net
 
   oss-bus:
-    image: valkey/valkey:8-alpine
+    image: docker.io/valkey/valkey:8-alpine
     restart: unless-stopped
     command: ["valkey-server", "--appendonly", "yes"]
     expose:
@@ -201,7 +201,7 @@ services:
       - oss-signer-net
 
   oss-gateway:
-    image: nginx:1.27-alpine
+    image: docker.io/library/nginx:1.27-alpine
     restart: unless-stopped
     depends_on:
       - gatekeeper-proxy

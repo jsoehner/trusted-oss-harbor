@@ -31,8 +31,14 @@ app.kubernetes.io/part-of: trusted-oss-harbor
 {{- end -}}
 
 {{- define "trusted-oss.sentinelHosts" -}}
+{{- if ge (int .Values.valkey.replicas) 3 -}}
 {{- $full := include "trusted-oss.fullname" . -}}
-{{- printf "%s-valkey-0.%s-valkey-headless:26379,%s-valkey-1.%s-valkey-headless:26379,%s-valkey-2.%s-valkey-headless:26379" $full $full $full $full $full $full -}}
+{{- $hosts := list -}}
+{{- range $i := until (int .Values.valkey.replicas) -}}
+{{- $hosts = append $hosts (printf "%s-valkey-%d.%s-valkey-headless:26379" $full $i $full) -}}
+{{- end -}}
+{{- join "," $hosts -}}
+{{- end -}}
 {{- end -}}
 
 {{- define "trusted-oss.topologySpread" -}}
@@ -58,6 +64,8 @@ topologySpreadConstraints:
 {{- end -}}
 
 {{- define "trusted-oss.downwardEnv" -}}
+- name: HOME
+  value: "/tmp"
 - name: TOPOLOGY_REGION
   value: {{ .Values.global.topology.region | quote }}
 - name: POD_NAME
