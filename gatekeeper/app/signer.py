@@ -2,11 +2,15 @@
 
 import base64
 import datetime
+import fcntl
 import hmac
 import hashlib
 import json
 import os
+import shutil
 import subprocess
+import tempfile
+import uuid
 from pathlib import Path
 from typing import Any, Tuple
 
@@ -326,5 +330,55 @@ def append_provenance_record(
         ).hexdigest(),
     }
     with provenance_log_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(record, sort_keys=True) + "\n")
+        try:
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            pass
+        try:
+            f.write(json.dumps(record, sort_keys=True) + "\n")
+            f.flush()
+        finally:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
     return record
+
+
+def prepare_runtime_gnupghome(
+    gnupghome: Path,
+    ephemeral_copy: bool = False,
+) -> Path:
+    """Return a writable 0o700 GNUPGHOME, cloning read-only K8s Secret keyrings into /tmp when needed."""
+    needs_copy = ephemeral_copy or not os.access(gnupghome, os.W_OK)
+    if not needs_copy:
+        return gnupghome
+
+    runtime_dir = Path(tempfile.gettempdir()) / f"gnupg-runtime-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+    runtime_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(runtime_dir, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+
+    if gnupghome.is_dir():
+        for item in gnupghome.iterdir():
+            if item.is_symlink():
+                continue
+            if item.is_file():
+                dst = runtime_dir / item.name
+                shutil.copy2(item, dst)
+                try:
+                    os.chmod(dst, 0o600)
+                except OSError:
+                    pass
+            elif item.is_dir() and item.name == "private-keys-v1.d":
+                sub_dst = runtime_dir / "private-keys-v1.d"
+                sub_dst.mkdir(parents=True, exist_ok=True, mode=0o700)
+                os.chmod(sub_dst, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+                for key_item in item.iterdir():
+                    if key_item.is_file() and not key_item.is_symlink():
+                        dst_key = sub_dst / key_item.name
+                        shutil.copy2(key_item, dst_key)
+                        try:
+                            os.chmod(dst_key, 0o600)
+                        except OSError:
+                            pass
+    return runtime_dir

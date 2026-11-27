@@ -1,0 +1,15 @@
+Trusted OSS Supply Chain Gatekeeper v{{ .Chart.AppVersion }} deployed!
+
+Microservices active in namespace {{ .Release.Namespace }}:
+  - gatekeeper-proxy     (HTTP / Maven / PyPI / OCI / BOM / Referrers)
+  - gatekeeper-scanner   (Stateless ClamAV + CVE + Archive + CycloneDX 1.6 BOM)
+  - gatekeeper-signer    (Zero-egress RSA-3072 GPG + FIPS 204 ML-DSA-65 + HMAC enclave)
+  - gatekeeper-worker    (Valkey Streams async remediation / warmup / JIT consumer)
+  - gatekeeper-scheduler ({{ .Values.scheduler.mode }} mode)
+  - valkey-ha            ({{ .Values.valkey.replicas }}-node Sentinel HA cluster)
+  - clamav               ({{ .Values.clamav.replicaCount }} replicas)
+
+Verify rollout:
+  kubectl -n {{ .Release.Namespace }} get pods,hpa,pdb,networkpolicy
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "trusted-oss.fullname" . }}-proxy {{ .Values.proxy.service.port }}:{{ .Values.proxy.service.port }}
+  curl -fsS http://127.0.0.1:{{ .Values.proxy.service.port }}/healthz

@@ -1,0 +1,247 @@
+global:
+  imageRegistry: ghcr.io/jsoehner
+  imagePullPolicy: IfNotPresent
+  topology:
+    region: local
+    zoneAwareRouting: true
+    spreadAcrossZones: true
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
+config:
+  cvssFailThreshold: "7.0"
+  autoPromoteCleanArtifacts: "true"
+  pqcSigningEnabled: "true"
+  bomGenerationEnabled: "true"
+  ociBomDeepScanEnabled: "true"
+  clamavRequired: "true"
+  trivyRequired: "false"
+  maxArtifactBytes: "262144000"
+  gcRetentionVersions: "0"
+  gcMaxUnusedDays: "90"
+  gcWarnUnusedDays: "75"
+  shutdownDrainSeconds: "5"
+  busStreamMaxlen: "10000"
+  busClaimIdleMs: "300000"
+  busMaxRetries: "3"
+  leaderLeaseTtlSeconds: "60"
+
+secrets:
+  existingSecret: ""
+  gatekeeperAdminToken: ""
+  internalServiceToken: ""
+  busPassword: ""
+  s3AccessKeyId: ""
+  s3SecretAccessKey: ""
+  gpgSigningKeyExistingSecret: ""
+
+storage:
+  backend: filesystem
+  pvc:
+    enabled: true
+    accessMode: ReadWriteMany
+    size: 200Gi
+    storageClassName: ""
+  s3:
+    endpointUrl: ""
+    bucket: ""
+    region: us-east-1
+    prefix: trusted-oss
+    usePathStyle: true
+
+# By default every microservice uses the single unified image
+# `ghcr.io/jsoehner/trusted-oss-gatekeeper:2.0.0` (role-activated via GATEKEEPER_ROLE).
+# Teams wanting minimal per-role images can override each `image.repository`
+# to `trusted-oss-gatekeeper-<role>` built from `gatekeeper/Dockerfile`.
+proxy:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: trusted-oss-gatekeeper
+    tag: "2.0.0"
+  service:
+    type: ClusterIP
+    port: 8000
+    trafficDistribution: PreferClose
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 12
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: true
+    minAvailable: 1
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 2Gi
+
+scanner:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: trusted-oss-gatekeeper
+    tag: "2.0.0"
+  service:
+    port: 8001
+    trafficDistribution: PreferClose
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 16
+    targetCPUUtilizationPercentage: 65
+  pdb:
+    enabled: true
+    minAvailable: 1
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "4"
+      memory: 4Gi
+
+signer:
+  enabled: true
+  replicaCount: 2
+  image:
+    repository: trusted-oss-gatekeeper
+    tag: "2.0.0"
+  service:
+    port: 8002
+    trafficDistribution: PreferClose
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 6
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: true
+    minAvailable: 1
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      cpu: "2"
+      memory: 1Gi
+
+worker:
+  enabled: true
+  replicaCount: 2
+  concurrency: 4
+  image:
+    repository: trusted-oss-gatekeeper
+    tag: "2.0.0"
+  service:
+    port: 8003
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 16
+    targetCPUUtilizationPercentage: 70
+  keda:
+    enabled: false
+    streamLagThreshold: "5"
+    pollingInterval: 15
+    cooldownPeriod: 60
+  pdb:
+    enabled: true
+    minAvailable: 1
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: "4"
+      memory: 4Gi
+
+scheduler:
+  enabled: true
+  mode: deployment
+  image:
+    repository: trusted-oss-gatekeeper
+    tag: "2.0.0"
+  replicaCount: 2
+  rescanSchedule: "0 * * * *"
+  gcSchedule: "30 * * * *"
+  digestSchedule: "0 6 * * *"
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+valkey:
+  enabled: true
+  image: valkey/valkey:8-alpine
+  replicas: 3
+  sentinelMasterName: mymaster
+  storageSize: 10Gi
+  storageClassName: ""
+  pdb:
+    enabled: true
+    minAvailable: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+
+clamav:
+  enabled: true
+  replicaCount: 2
+  image: clamav/clamav:1.4
+  service:
+    port: 3310
+    trafficDistribution: PreferClose
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 8
+    targetCPUUtilizationPercentage: 75
+  pdb:
+    enabled: true
+    minAvailable: 1
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1536Mi
+    limits:
+      cpu: "2"
+      memory: 3Gi
+
+ingress:
+  enabled: false
+  className: nginx
+  host: oss.example.com
+  tlsSecretName: trusted-oss-tls
+  mtlsClientCaSecret: ""
+  annotations: {}
+
+networkPolicies:
+  enabled: true
+
+serviceMonitor:
+  enabled: false
+  interval: 30s

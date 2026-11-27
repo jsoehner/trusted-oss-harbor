@@ -32,3 +32,24 @@ A full-lifecycle security assessment of `trusted-oss-harbor` identified **13 sec
 - **Bandit SAST (`-ll`)**: 0 Medium/High findings
 - **Semgrep SAST (`p/security-audit`, `p/owasp-top-ten`, `--severity ERROR`)**: 0 ERROR findings
 - **Dependency Audit (`pip-audit`)**: 0 known vulnerabilities
+
+---
+
+## v2.0.0 Kubernetes Multi-Microservice Security Assessment (`2026-11-27`)
+
+- **Scope**: v2.0.0 multi-microservice decomposition (`scanner_service.py`, `signer_service.py`, `service_clients.py`, `internal_auth.py`, `metrics.py`, `coordination.py`, `bus.py`, `object_store.py`, `scheduler.py`, `worker.py`, `main.py`, `scripts/nas_entrypoint.sh`, Helm chart, and Kustomize overlays).
+- **Methodology**: `security-audit-orchestrator`, `security-scanning-security-sast` (Bandit), `security-scanning-security-hardening`, `backend-security-coder`, and `k8s-security-policies` (STRIDE & CIS Kubernetes Benchmark review).
+- **Summary**: Identified **10 security defects (`V2-SEC-01` .. `V2-SEC-10`)** across DoS/resource bounds, Kubernetes NetworkPolicy enclave isolation, Valkey HA authentication, S3 SigV4 SSRF/redirect hardening, metric cardinality bounds, and error sanitization. **All 10 defects have been fixed** and verified with regression tests in `gatekeeper/tests/test_v2_microservices_and_k8s.py`.
+
+| ID | Severity | CWE | Component | Defect Summary | Remediation | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| V2-SEC-01 | **High** | CWE-770 | `gatekeeper/app/scanner_service.py` | `/internal/v2/scan` accepted unbounded `oci_layers` file counts and cumulative bytes. | Enforced `oci_bom_max_layers` and streaming `oci_bom_max_layer_bytes` caps (HTTP `413`). | **Fixed** |
+| V2-SEC-02 | **High** | CWE-770 | `metrics.py`, `main.py`, `scanner_service.py`, `signer_service.py` | Unbounded `MetricsRegistry` series and raw `request.url.path` labels risked OOM via cardinality explosion. | Added `max_series_per_metric` cap (`__overflow__`) and recorded FastAPI route templates (`__unmatched__` fallback). | **Fixed** |
+| V2-SEC-03 | **High** | CWE-306 / Headers | `deploy/helm/.../ingress.yaml`, `main.py`, `scanner_service.py`, `signer_service.py` | External Ingress did not block `/metrics` or `/internal/`; microservice responses lacked defense-in-depth security headers. | Blocked `/metrics` and `/internal/` at Ingress (`403`), enforced `X-Content-Type-Options`/`X-Frame-Options`/`Referrer-Policy`, and added `Cache-Control: no-store` on `/internal/v2/*` & `/audit/*`. | **Fixed** |
+| V2-SEC-04 | **High** | CWE-306 / CWE-319 | `valkey-ha.yaml`, `kustomize/base/valkey.yaml`, `clamav.yaml` | Valkey StatefulSet lacked `requirepass`/`sentinel auth-pass` wiring, and `valkey`/`clamav` pods did not disable `automountServiceAccountToken`. | Set `automountServiceAccountToken: false` and configured `umask 077` `valkey.conf`/`sentinel.conf` + `REDISCLI_AUTH` probes from `BUS_PASSWORD` Secret. | **Fixed** |
+| V2-SEC-05 | **High** | CWE-22 / CWE-409 / CWE-918 | `gatekeeper/app/object_store.py` | `S3ObjectStore` lacked key traversal validation, streaming `max_bytes` download/upload caps, endpoint URL scheme validation, and redirect disabling. | Added `_validate_s3_key()`, `validate_service_url()`, `max_bytes` streaming enforcement, chunked SHA-256, and `follow_redirects=False`. | **Fixed** |
+| V2-SEC-06 | **Medium** | CWE-22 / CWE-73 | `internal_auth.py`, `scanner_service.py`, `signer_service.py` | Multipart upload filenames needed strict character allowlist sanitization before staging. | Added `sanitize_upload_filename()` stripping control/backslash/traversal chars to `[A-Za-z0-9._+-]`. | **Fixed** |
+| V2-SEC-07 | **Medium** | CWE-918 | `service_clients.py`, `scheduler.py` | Internal HTTP clients and `DIGEST_FRONTEND_URL` did not enforce `follow_redirects=False` or URL scheme validation. | Enforced `follow_redirects=False` on `RemoteScannerClient`, `RemoteSignerClient`, and `scheduler.py` + `validate_service_url()`. | **Fixed** |
+| V2-SEC-08 | **High** | CIS K8s / Bypass | `deploy/helm/.../networkpolicies.yaml`, `kustomize/base/networkpolicies.yaml` | Additive `allow-dns-egress` (`podSelector: {}`) allowed DNS port 53 egress from the zero-egress `gatekeeper-signer` enclave. | Excluded `signer` (`NotIn: ["signer"]`) from `allow-dns-egress` and restricted DNS egress strictly to `kube-system`. | **Fixed** |
+| V2-SEC-09 | **Low** | CWE-703 / B110 | `gatekeeper/app/bus.py` | `ValkeyJobBus.queue_metrics()` used 3 silent `except Exception: pass` blocks (Bandit B110). | Replaced silent passes with `logger.debug()` diagnostics (0 Bandit findings across all new v2.0.0 modules). | **Fixed** |
+| V2-SEC-10 | **Medium** | CWE-209 | `gatekeeper/app/main.py` | Remote scanner/signer exceptions propagated internal URLs/trace detail into HTTP `500` responses. | Logged detailed error server-side and returned sanitized HTTP `502` messages. | **Fixed** |

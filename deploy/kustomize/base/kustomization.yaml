@@ -1,0 +1,15 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: trusted-oss
+resources:
+  - namespace.yaml
+  - serviceaccounts.yaml
+  - configmap.yaml
+  - proxy.yaml
+  - scanner.yaml
+  - signer.yaml
+  - worker.yaml
+  - scheduler-cronjobs.yaml
+  - valkey.yaml
+  - clamav.yaml
+  - networkpolicies.yaml

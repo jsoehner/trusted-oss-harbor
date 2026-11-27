@@ -1,0 +1,70 @@
+# 3-Availability-Zone High-Availability Production Profile (Single Region)
+global:
+  topology:
+    region: us-east-1
+    zoneAwareRouting: true
+    spreadAcrossZones: true
+
+proxy:
+  replicaCount: 3
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 18
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+scanner:
+  replicaCount: 3
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 24
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+signer:
+  replicaCount: 3
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 9
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+worker:
+  replicaCount: 3
+  concurrency: 4
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 24
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+clamav:
+  replicaCount: 3
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 9
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+valkey:
+  replicas: 3
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+scheduler:
+  mode: deployment
+  replicaCount: 2
+
+networkPolicies:
+  enabled: true

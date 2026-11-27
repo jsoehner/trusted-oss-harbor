@@ -7,6 +7,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.0] - 2026-11-27
+
+### Breaking Changes
+- **Major Version Bump (`1.7.0` -> `2.0.0`) & Kubernetes Multi-Microservice Decomposition ([ADR-0014](docs/adr/0014-kubernetes-multi-microservice-zonal-regional-architecture.md))**:
+  - Gatekeeper is decomposed into five independently scalable microservices (`gatekeeper-proxy`, `gatekeeper-scanner`, `gatekeeper-signer`, `gatekeeper-worker`, `gatekeeper-scheduler`) while preserving **100% single-container all-in-one compatibility (`GATEKEEPER_ROLE=all`, default)** running `Nginx + ClamAV + freshclam + Gatekeeper`.
+  - The unified container entrypoint (`scripts/nas_entrypoint.sh`) supports role activation inside the single `ghcr.io/jsoehner/trusted-oss-gatekeeper:2.0.0` image (skipping `supervisord`/root-only `chown` when `GATEKEEPER_ROLE` is a microservice role), and `gatekeeper/Dockerfile` also provides optional minimal per-role build targets (`make build-microservices`).
+  - Multi-microservice deployments require `INTERNAL_SERVICE_TOKEN` (fail-closed HTTP `503` if unset or placeholder) for `/internal/v2/*` calls between `proxy`/`worker` and `scanner`/`signer`.
+  - Horizontally scaled `gatekeeper-worker` pods (`GATEKEEPER_ROLE=worker`) disable inline scheduler loops (`SCHEDULER_ENABLED=false` by default) in favor of `gatekeeper-scheduler` (leader-elected Deployment or Kubernetes `CronJob`).
+
+### Added
+- **Isolated Microservices & Zero-Trust Key Enclave**:
+  - Added `gatekeeper/app/scanner_service.py` (`GATEKEEPER_ROLE=scanner`, `POST /internal/v2/scan`) for stateless ClamAV/Archive/CVE/CycloneDX BOM scanning with zero access to private keys.
+  - Added `gatekeeper/app/signer_service.py` (`GATEKEEPER_ROLE=signer`, `GET /internal/v2/public-keys`, `POST /internal/v2/sign`, `POST /internal/v2/provenance`) running in a zero-egress network enclave with `GNUPG_EPHEMERAL_COPY` support (`prepare_runtime_gnupghome`).
+  - Added `gatekeeper/app/service_clients.py` (`RemoteScannerClient`, `RemoteSignerClient`) and `gatekeeper/app/internal_auth.py` (`require_internal_service_token`, Downward API topology metadata & `X-Gatekeeper-Region`/`X-Gatekeeper-Zone`/`X-Gatekeeper-Role` headers).
+  - Added `gatekeeper/app/scheduler.py` (`GATEKEEPER_ROLE=scheduler`) supporting Kubernetes `CronJob` `--once <unscanned|rescan|gc|digest>` and Valkey-lease active-passive leader election.
+- **Distributed Coordination, HA Valkey Sentinel/Streams & Pluggable S3 Storage**:
+  - Added `gatekeeper/app/coordination.py` (`ValkeyDistributedLock` with Lua compare-and-delete release, `LockManager`, `DistributedLeaderElector`, `DistributedStateStore` for cross-pod JIT state).
+  - Enhanced `gatekeeper/app/bus.py` (`ValkeyJobBus`) with Valkey Sentinel HA (`BUS_SENTINEL_HOSTS`, `BUS_SENTINEL_MASTER`), `ping()`, `queue_metrics()`, stream `MAXLEN` trimming, `XAUTOCLAIM` orphaned message recovery, and dead-letter queue (`trusted_oss:jobs:dlq`).
+  - Added `gatekeeper/app/object_store.py` (`S3ObjectStore` with pure-Python AWS SigV4 signing, L1 local hydration, and L2 S3 CRR multi-region replication).
+  - Added `gatekeeper/app/metrics.py` and `/startupz`, `/readyz`, `/metrics` (Prometheus `0.0.4`) endpoints plus graceful shutdown drain (`SHUTDOWN_DRAIN_SECONDS`) across all services and `WORKER_HEALTH_PORT` probe server for `gatekeeper/app/worker.py`.
+- **Kubernetes Helm Chart, Kustomize Overlays & Multi-Target Container Builds**:
+  - Added multi-target `gatekeeper/Dockerfile` (`proxy`, `scanner`, `signer`, `worker`, `scheduler`) and `docker-compose.microservices.yml`.
+  - Added production Helm chart under `deploy/helm/trusted-oss-harbor/` with `values-zonal-ha.yaml` (3-AZ `topologySpreadConstraints`, `PreferClose`, PDBs, HPAs, Valkey 3-node Sentinel HA, zero-egress `NetworkPolicy`) and `values-multi-region.yaml` (active-active S3 CRR, KEDA `ScaledObject`, `CronJob` schedulers, `ServiceMonitor`).
+  - Added Kustomize base and overlays (`zonal-ha`, `regional-us-east-1`, `regional-eu-west-1`) under `deploy/kustomize/` and operator guide [`docs/kubernetes-ha-architecture.md`](docs/kubernetes-ha-architecture.md).
+
+### Changed
+- **Multi-Replica Concurrency Hardening**: Updated `atomic_promote_artifact()` (`gatekeeper/app/storage.py`) and `record_component_access()` / `update_latest_tag()` (`gatekeeper/app/remediation.py`) to use per-operation UUID nonces instead of `os.getpid()` (safe when all pods run as `PID 1`), and guarded JSONL audit appends (`gatekeeper/app/activity.py`, `gatekeeper/app/signer.py`, `gatekeeper/app/main.py`) with `fcntl.flock()`.
+
+## [1.8.0-pre] - 2026-11-26
+
 ### Added
 - **OCI Layer Crypto Risk Posture, X.509/JKS Certificate Auditing & ORAS/Catalog Reporting ([ADR-0013](docs/adr/0013-oci-layer-cbom-risk-posture-and-oras-catalog-reporting.md))**:
   - Added `gatekeeper/app/crypto_risk.py` with pure-Python PEM/DER/JKS X.509 certificate auditing, `openssl.cnf` / `java.security` policy analysis, `/lib/apk/db/installed` OS package parsing, Active vs. Passive risk classification, and PQC Compiled-vs-Coding risk tracking (`PQC_COMPILED_BUT_UNUSED`).

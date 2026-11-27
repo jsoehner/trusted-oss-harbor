@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gatekeeper-config
+  namespace: trusted-oss
+data:
+  OSS_DATA_ROOT: "/data/trusted-oss"
+  TOPOLOGY_REGION: "us-east-1"
+  CVSS_FAIL_THRESHOLD: "7.0"
+  AUTO_PROMOTE_CLEAN_ARTIFACTS: "true"
+  PQC_SIGNING_ENABLED: "true"
+  BOM_GENERATION_ENABLED: "true"
+  OCI_BOM_DEEP_SCAN_ENABLED: "true"
+  CLAMAV_HOST: "clamav"
+  CLAMAV_PORT: "3310"
+  CLAMAV_REQUIRED: "true"
+  TRIVY_REQUIRED: "false"
+  SHUTDOWN_DRAIN_SECONDS: "5"
+  BUS_URL: "redis://valkey-master:6379/0"
+  BUS_SENTINEL_HOSTS: "valkey-0.valkey-headless:26379,valkey-1.valkey-headless:26379,valkey-2.valkey-headless:26379"
+  BUS_SENTINEL_MASTER: "mymaster"
+  BUS_STREAM_MAXLEN: "10000"
+  BUS_CLAIM_IDLE_MS: "300000"
+  BUS_MAX_RETRIES: "3"
+  LEADER_LEASE_TTL_SECONDS: "60"
+  SCANNER_SERVICE_URL: "http://gatekeeper-scanner:8001"
+  SIGNER_SERVICE_URL: "http://gatekeeper-signer:8002"
+  STORAGE_BACKEND: "filesystem"

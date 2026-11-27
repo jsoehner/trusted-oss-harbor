@@ -1,0 +1,87 @@
+# Active-Active Multi-Region Profile (S3 Cross-Region Replication + KEDA + CronJobs)
+global:
+  topology:
+    region: us-east-1
+    zoneAwareRouting: true
+    spreadAcrossZones: true
+
+storage:
+  backend: s3
+  pvc:
+    enabled: false
+  s3:
+    endpointUrl: ""
+    bucket: trusted-oss-global-artifacts
+    region: us-east-1
+    prefix: trusted-oss
+    usePathStyle: false
+
+proxy:
+  replicaCount: 3
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 30
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+scanner:
+  replicaCount: 3
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 36
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+signer:
+  replicaCount: 3
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 12
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+worker:
+  replicaCount: 3
+  concurrency: 6
+  autoscaling:
+    enabled: false
+  keda:
+    enabled: true
+    streamLagThreshold: "5"
+    pollingInterval: 10
+    cooldownPeriod: 60
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+clamav:
+  replicaCount: 3
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 12
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+valkey:
+  replicas: 3
+  pdb:
+    enabled: true
+    minAvailable: 2
+
+scheduler:
+  mode: cronjob
+
+networkPolicies:
+  enabled: true
+
+serviceMonitor:
+  enabled: true
+  interval: 15s

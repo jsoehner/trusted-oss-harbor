@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -175,16 +176,22 @@ def update_latest_tag(
     }
     path = _latest_tags_path(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(tags, indent=2) + "\n", encoding="utf-8")
+    nonce = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    tmp_tags = path.with_name(f".{path.name}.tmp.{nonce}")
+    tmp_tags.write_text(json.dumps(tags, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_tags, path)
 
     if ecosystem == "pypi":
         norm_pkg = normalize_pypi_name(component)
         pkg_dir = resolve_safe_relative_path(settings.trusted_pypi_dir, norm_pkg)
         pkg_dir.mkdir(parents=True, exist_ok=True)
-        (pkg_dir / "latest.json").write_text(
+        latest_json = pkg_dir / "latest.json"
+        tmp_lj = latest_json.with_name(f".latest.json.tmp.{nonce}")
+        tmp_lj.write_text(
             json.dumps({"tag": "latest", "version": version, "artifact": rel_artifact_path}, indent=2) + "\n",
             encoding="utf-8",
         )
+        os.replace(tmp_lj, latest_json)
     elif ecosystem == "maven" and ":" in component:
         group_id, artifact_id = component.split(":", 1)
         if not group_id or not artifact_id or "/" in group_id or "\\" in group_id or ".." in group_id or "/" in artifact_id or "\\" in artifact_id or ".." in artifact_id:
@@ -203,7 +210,10 @@ def update_latest_tag(
             "  </versioning>\n"
             "</metadata>\n"
         )
-        (art_dir / "maven-metadata.xml").write_text(xml, encoding="utf-8")
+        meta_xml = art_dir / "maven-metadata.xml"
+        tmp_xml = meta_xml.with_name(f".maven-metadata.xml.tmp.{nonce}")
+        tmp_xml.write_text(xml, encoding="utf-8")
+        os.replace(tmp_xml, meta_xml)
 
 
 _SKIP_GC_SUFFIXES = (".asc", ".mldsa65", ".sha256", ".sha384", ".sha512", ".metadata.json", ".html")
@@ -246,7 +256,7 @@ def record_component_access(
     access_map[key] = now
     path = _access_log_path(settings)
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{uuid.uuid4().hex[:8]}")
     tmp.write_text(json.dumps(access_map, indent=2), encoding="utf-8")
     os.replace(tmp, path)
 

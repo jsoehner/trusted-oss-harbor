@@ -70,6 +70,20 @@ sequenceDiagram
     FE-->>C: 200 OK {status: "completed"}
 ```
 
+## Kubernetes Multi-Microservice & Zonal/Regional HA (v2.0.0)
+
+In addition to single-node Docker Compose and single-container NAS appliance deployments (`GATEKEEPER_ROLE=all` — running `Nginx + ClamAV + freshclam + Gatekeeper` identically to v1.7.0), **v2.0.0** supports a zero-trust, horizontally scalable **5-microservice Kubernetes architecture** across Availability Zones and Regions ([`docs/kubernetes-ha-architecture.md`](docs/kubernetes-ha-architecture.md), [ADR-0014](docs/adr/0014-kubernetes-multi-microservice-zonal-regional-architecture.md)). By default, Kubernetes manifests use the **same unified container image (`ghcr.io/jsoehner/trusted-oss-gatekeeper:2.0.0`)** role-activated via `GATEKEEPER_ROLE`, with optional minimal per-role builds via `gatekeeper/Dockerfile` (`make build-microservices`):
+
+- **Microservices**: `gatekeeper-proxy` (HTTP/OCI/Maven/PyPI/BOM), `gatekeeper-scanner` (stateless ClamAV/CVE/BOM), `gatekeeper-signer` (zero-egress RSA-3072 GPG + ML-DSA-65 + HMAC enclave), `gatekeeper-worker` (KEDA/HPA Valkey Streams consumer), and `gatekeeper-scheduler` (Valkey leader-elected or Kubernetes `CronJob`).
+- **Zonal & Regional Resilience**: `topologySpreadConstraints` across zones, `trafficDistribution: PreferClose`, `PodDisruptionBudget`s, 3-node Valkey Sentinel HA (`XAUTOCLAIM` + DLQ), distributed `SET NX PX` locks, `restricted` Pod Security Standard, and pure-Python SigV4 `S3ObjectStore` for active-active multi-region S3 Cross-Region Replication.
+- **Deploy**:
+  - Helm (3-AZ HA): `helm upgrade --install trusted-oss ./deploy/helm/trusted-oss-harbor -f deploy/helm/trusted-oss-harbor/values-zonal-ha.yaml`
+  - Helm (Active-Active Multi-Region): `helm upgrade --install trusted-oss ./deploy/helm/trusted-oss-harbor -f deploy/helm/trusted-oss-harbor/values-multi-region.yaml`
+  - Kustomize: `kubectl apply -k deploy/kustomize/overlays/zonal-ha`
+  - Local Microservices Compose: `make up-microservices`
+
+---
+
 ## Architecture Highlights
 
 1. **Persistent Storage Mount (`OSS_DATA_ROOT`, live on TrueNAS `/mnt/Pool1/trusted-oss-data`)**:

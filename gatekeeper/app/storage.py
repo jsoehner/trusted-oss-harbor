@@ -5,6 +5,7 @@ import html
 import os
 import re
 import shutil
+import uuid
 from pathlib import Path
 from typing import NamedTuple
 
@@ -87,10 +88,14 @@ def atomic_promote_artifact(
 ) -> None:
     """Atomically promote a scanned & signed artifact and its .asc/.mldsa65/.sha* and BOM sidecars."""
     dest_file.parent.mkdir(parents=True, exist_ok=True)
-    pid = os.getpid()
-    tmp_dest = dest_file.with_name(f".{dest_file.name}.tmp.{pid}")
-    tmp_sig = dest_file.with_name(f".{dest_file.name}.asc.tmp.{pid}")
-    tmp_pqc = dest_file.with_name(f".{dest_file.name}.mldsa65.tmp.{pid}") if pqc_sig_file and pqc_sig_file.exists() else None
+    nonce = f"{os.getpid()}.{uuid.uuid4().hex[:8]}"
+    tmp_dest = dest_file.with_name(f".{dest_file.name}.tmp.{nonce}")
+    tmp_sig = dest_file.with_name(f".{dest_file.name}.asc.tmp.{nonce}")
+    tmp_pqc = (
+        dest_file.with_name(f".{dest_file.name}.mldsa65.tmp.{nonce}")
+        if pqc_sig_file and pqc_sig_file.exists()
+        else None
+    )
 
     shutil.copy2(staged_file, tmp_dest)
     shutil.copy2(sig_file, tmp_sig)
@@ -101,7 +106,7 @@ def atomic_promote_artifact(
     if extra_sidecars:
         for suffix, src_path in extra_sidecars.items():
             if src_path and src_path.exists():
-                tmp_extra = dest_file.with_name(f".{dest_file.name}{suffix}.tmp.{pid}")
+                tmp_extra = dest_file.with_name(f".{dest_file.name}{suffix}.tmp.{nonce}")
                 shutil.copy2(src_path, tmp_extra)
                 staged_extras.append((tmp_extra, dest_file.with_name(f"{dest_file.name}{suffix}")))
 
@@ -112,16 +117,16 @@ def atomic_promote_artifact(
     for tmp_extra, final_extra in staged_extras:
         os.replace(tmp_extra, final_extra)
 
-    dest_file.with_name(f"{dest_file.name}.sha256").write_text(
-        f"{digests.sha256}\n", encoding="utf-8"
-    )
-    if digests.sha384:
-        dest_file.with_name(f"{dest_file.name}.sha384").write_text(
-            f"{digests.sha384}\n", encoding="utf-8"
-        )
-    dest_file.with_name(f"{dest_file.name}.sha512").write_text(
-        f"{digests.sha512}\n", encoding="utf-8"
-    )
+    for digest_ext, digest_val in (
+        (".sha256", digests.sha256),
+        (".sha384", digests.sha384),
+        (".sha512", digests.sha512),
+    ):
+        if not digest_val:
+            continue
+        tmp_digest = dest_file.with_name(f".{dest_file.name}{digest_ext}.tmp.{nonce}")
+        tmp_digest.write_text(f"{digest_val}\n", encoding="utf-8")
+        os.replace(tmp_digest, dest_file.with_name(f"{dest_file.name}{digest_ext}"))
 
 
 def normalize_pypi_name(name: str) -> str:

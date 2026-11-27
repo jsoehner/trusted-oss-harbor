@@ -1,0 +1,221 @@
+name: trusted-oss-harbor-microservices
+
+# Local v2.0.0 5-microservice reference stack demonstrating strict key isolation:
+# - Only `gatekeeper-signer` has access to private GPG / ML-DSA-65 / HMAC keys.
+# - `gatekeeper-proxy`, `gatekeeper-scanner`, `gatekeeper-worker`, and `gatekeeper-scheduler`
+#   never hold private signing key material.
+
+services:
+  clamav:
+    image: clamav/clamav:1.4
+    restart: unless-stopped
+    volumes:
+      - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/scanners/clamav:/var/lib/clamav
+      - ./config/clamav/clamd.conf:/etc/clamav/clamd.conf:ro
+      - ./config/clamav/freshclam.conf:/etc/clamav/freshclam.conf:ro
+    expose:
+      - "3310"
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 90s
+    networks:
+      - oss-trust-net
+
+  oss-bus:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    command: ["valkey-server", "--appendonly", "yes"]
+    expose:
+      - "6379"
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    networks:
+      - oss-trust-net
+
+  gatekeeper-signer:
+    build:
+      context: ./gatekeeper
+      dockerfile: Dockerfile
+      target: signer
+    restart: unless-stopped
+    environment:
+      GATEKEEPER_ROLE: signer
+      OSS_DATA_ROOT: /data/trusted-oss
+      GNUPGHOME: /data/trusted-oss/keys/gnupg
+      GNUPG_EPHEMERAL_COPY: "true"
+      GPG_KEY_NAME: ${GPG_KEY_NAME:-Trusted OSS Supply Chain Authority}
+      GPG_KEY_EMAIL: ${GPG_KEY_EMAIL:-oss-signing@the-techy.com}
+      GPG_PASSPHRASE: ${GPG_PASSPHRASE:-}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN must be set}
+      PQC_SIGNING_ENABLED: ${PQC_SIGNING_ENABLED:-true}
+      TOPOLOGY_REGION: ${TOPOLOGY_REGION:-local}
+      TOPOLOGY_ZONE: ${TOPOLOGY_ZONE:-local-a}
+    volumes:
+      - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/keys:/data/trusted-oss/keys
+    expose:
+      - "8002"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8002/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - oss-signer-net
+
+  gatekeeper-scanner:
+    build:
+      context: ./gatekeeper
+      dockerfile: Dockerfile
+      target: scanner
+    restart: unless-stopped
+    depends_on:
+      clamav:
+        condition: service_started
+    environment:
+      GATEKEEPER_ROLE: scanner
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: "3310"
+      CLAMAV_REQUIRED: ${CLAMAV_REQUIRED:-true}
+      CVSS_FAIL_THRESHOLD: ${CVSS_FAIL_THRESHOLD:-7.0}
+      BOM_GENERATION_ENABLED: ${BOM_GENERATION_ENABLED:-true}
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN must be set}
+      TOPOLOGY_REGION: ${TOPOLOGY_REGION:-local}
+      TOPOLOGY_ZONE: ${TOPOLOGY_ZONE:-local-a}
+    expose:
+      - "8001"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8001/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      - oss-trust-net
+
+  gatekeeper-proxy:
+    build:
+      context: ./gatekeeper
+      dockerfile: Dockerfile
+      target: proxy
+    restart: unless-stopped
+    depends_on:
+      oss-bus:
+        condition: service_healthy
+      gatekeeper-scanner:
+        condition: service_healthy
+      gatekeeper-signer:
+        condition: service_healthy
+    environment:
+      GATEKEEPER_ROLE: proxy
+      BUS_URL: redis://oss-bus:6379/0
+      SCANNER_SERVICE_URL: http://gatekeeper-scanner:8001
+      SIGNER_SERVICE_URL: http://gatekeeper-signer:8002
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN must be set}
+      OSS_DATA_ROOT: /data/trusted-oss
+      GATEKEEPER_ADMIN_TOKEN: ${GATEKEEPER_ADMIN_TOKEN:?GATEKEEPER_ADMIN_TOKEN must be set}
+      TOPOLOGY_REGION: ${TOPOLOGY_REGION:-local}
+      TOPOLOGY_ZONE: ${TOPOLOGY_ZONE:-local-a}
+    volumes:
+      - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/packages:/data/trusted-oss/packages
+      - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/harbor:/data/trusted-oss/harbor
+      - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/audit:/data/trusted-oss/audit
+      - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/catalog:/data/trusted-oss/catalog
+    expose:
+      - "8000"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/readyz"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+    networks:
+      oss-trust-net:
+        aliases:
+          - oss-frontend
+      oss-signer-net: {}
+
+  gatekeeper-worker:
+    build:
+      context: ./gatekeeper
+      dockerfile: Dockerfile
+      target: worker
+    restart: unless-stopped
+    depends_on:
+      oss-bus:
+        condition: service_healthy
+      gatekeeper-scanner:
+        condition: service_healthy
+      gatekeeper-signer:
+        condition: service_healthy
+    environment:
+      GATEKEEPER_ROLE: worker
+      SCHEDULER_ENABLED: "false"
+      WORKER_HEALTH_PORT: "8003"
+      BUS_URL: redis://oss-bus:6379/0
+      SCANNER_SERVICE_URL: http://gatekeeper-scanner:8001
+      SIGNER_SERVICE_URL: http://gatekeeper-signer:8002
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN must be set}
+      OSS_DATA_ROOT: /data/trusted-oss
+      GATEKEEPER_ADMIN_TOKEN: ${GATEKEEPER_ADMIN_TOKEN:?GATEKEEPER_ADMIN_TOKEN must be set}
+      ENGINE_MAX_CONCURRENCY: ${ENGINE_MAX_CONCURRENCY:-4}
+      TOPOLOGY_REGION: ${TOPOLOGY_REGION:-local}
+      TOPOLOGY_ZONE: ${TOPOLOGY_ZONE:-local-a}
+    volumes:
+      - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/packages:/data/trusted-oss/packages
+      - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/harbor:/data/trusted-oss/harbor
+      - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/audit:/data/trusted-oss/audit
+      - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/catalog:/data/trusted-oss/catalog
+    expose:
+      - "8003"
+    networks:
+      - oss-trust-net
+      - oss-signer-net
+
+  gatekeeper-scheduler:
+    build:
+      context: ./gatekeeper
+      dockerfile: Dockerfile
+      target: scheduler
+    restart: unless-stopped
+    depends_on:
+      oss-bus:
+        condition: service_healthy
+    environment:
+      GATEKEEPER_ROLE: scheduler
+      SCHEDULER_ENABLED: "true"
+      BUS_URL: redis://oss-bus:6379/0
+      SIGNER_SERVICE_URL: http://gatekeeper-signer:8002
+      INTERNAL_SERVICE_TOKEN: ${INTERNAL_SERVICE_TOKEN:?INTERNAL_SERVICE_TOKEN must be set}
+      OSS_DATA_ROOT: /data/trusted-oss
+      GATEKEEPER_ADMIN_TOKEN: ${GATEKEEPER_ADMIN_TOKEN:?GATEKEEPER_ADMIN_TOKEN must be set}
+      CVE_RESCAN_INTERVAL_SECONDS: ${CVE_RESCAN_INTERVAL_SECONDS:-3600}
+      LEADER_LEASE_TTL_SECONDS: ${LEADER_LEASE_TTL_SECONDS:-60}
+    volumes:
+      - ${OSS_DATA_ROOT:-/home/jsoehner/trusted-oss-data}/audit:/data/trusted-oss/audit
+    networks:
+      - oss-trust-net
+      - oss-signer-net
+
+  oss-gateway:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      - gatekeeper-proxy
+    ports:
+      - "8443:8443"
+      - "8080:8080"
+    volumes:
+      - ./config/nginx/oss-gateway.conf:/etc/nginx/conf.d/default.conf:ro
+    networks:
+      - oss-trust-net
+
+networks:
+  oss-trust-net:
+    driver: bridge
+  oss-signer-net:
+    driver: bridge
+    internal: true

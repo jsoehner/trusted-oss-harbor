@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: gatekeeper-config
+  namespace: trusted-oss
+data:
+  TOPOLOGY_REGION: "us-east-1"
+  STORAGE_BACKEND: "s3"
+  S3_BUCKET: "trusted-oss-artifacts-us-east-1"
+  S3_REGION: "us-east-1"
+  S3_PREFIX: "trusted-oss"
+  S3_USE_PATH_STYLE: "false"

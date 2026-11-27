@@ -1,0 +1,16 @@
+apiVersion: v2
+name: trusted-oss-harbor
+description: Highly resilient, zero-trust Kubernetes multi-microservice chart for Trusted OSS Supply Chain Gatekeeper
+type: application
+version: 2.0.0
+appVersion: "2.0.0"
+home: https://github.com/jsoehner/trusted-oss-harbor
+keywords:
+  - supply-chain-security
+  - sbom
+  - cbom
+  - pqc
+  - kubernetes
+  - high-availability
+maintainers:
+  - name: jsoehner

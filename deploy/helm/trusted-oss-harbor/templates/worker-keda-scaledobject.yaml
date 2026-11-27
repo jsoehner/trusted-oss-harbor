@@ -1,0 +1,23 @@
+{{- if and .Values.worker.enabled .Values.worker.keda.enabled }}
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: {{ include "trusted-oss.fullname" . }}-worker-stream-scaler
+  labels:
+    {{- include "trusted-oss.labels" . | nindent 4 }}
+    app.kubernetes.io/component: worker
+spec:
+  scaleTargetRef:
+    name: {{ include "trusted-oss.fullname" . }}-worker
+  pollingInterval: {{ .Values.worker.keda.pollingInterval }}
+  cooldownPeriod: {{ .Values.worker.keda.cooldownPeriod }}
+  minReplicaCount: {{ .Values.worker.autoscaling.minReplicas }}
+  maxReplicaCount: {{ .Values.worker.autoscaling.maxReplicas }}
+  triggers:
+    - type: redis-streams
+      metadata:
+        address: "{{ include "trusted-oss.fullname" . }}-valkey-master:6379"
+        stream: trusted_oss:jobs:stream
+        consumerGroup: oss-engine-group
+        pendingEntriesCount: {{ .Values.worker.keda.streamLagThreshold | quote }}
+{{- end }}

@@ -1,7 +1,9 @@
 """FastAPI application for the Trusted OSS Quarantine, Scan, and Sign Gatekeeper."""
 
 import asyncio
+import base64
 from contextlib import asynccontextmanager
+import fcntl
 import json
 import logging
 import os
@@ -9,7 +11,10 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import subprocess
 import sys
+import tempfile
+import time
 from typing import Annotated, Any
 from urllib.parse import urlparse
 import uuid
@@ -35,12 +40,22 @@ from app.bom_generator import (
 from app.crypto_risk import RISK_LEVEL_ORDER, extract_cbom_risk_summary
 from app.bus import BaseJobBus, create_job_bus
 from app.config import Settings
+from app.coordination import DistributedStateStore, LockManager
 from app.discovery import (
     discover_github_projects,
     discover_local_projects,
     merge_catalogs,
 )
+from app.internal_auth import build_topology_headers, build_topology_info
+from app.metrics import METRICS
+from app.object_store import (
+    BaseObjectStore,
+    create_object_store,
+    hydrate_artifact_bundle_from_store,
+    sync_artifact_bundle_to_store,
+)
 from app.scanner import evaluate_artifact_security
+from app.service_clients import RemoteScannerClient, RemoteSignerClient
 from app.signer import (
     SigningError,
     append_provenance_record,
@@ -157,7 +172,12 @@ async def _stream_download_to_file(
 
 
 def initialize_storage_and_keys(settings: Settings) -> Path:
-    """Create persistent directory structure and ensure Trusted OSS GPG, PQC, and HMAC keys exist."""
+    """Create persistent directory structure and ensure Trusted OSS GPG, PQC, and HMAC keys exist.
+
+    When `SIGNER_SERVICE_URL` is configured on non-signer microservices (`proxy`,
+    `frontend`, `worker`, `engine`), private keys are NOT generated or stored locally;
+    public keys are synchronized from `gatekeeper-signer` instead.
+    """
     for directory in (
         settings.quarantine_dir,
         settings.trusted_maven_dir,
@@ -166,8 +186,19 @@ def initialize_storage_and_keys(settings: Settings) -> Path:
         settings.public_keys_dir,
         settings.mldsa_keys_dir,
         settings.provenance_log_path.parent,
+        settings.gnupghome,
     ):
         directory.mkdir(parents=True, exist_ok=True)
+    os.chmod(settings.gnupghome, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+
+    if settings.signer_service_url.strip() and settings.gatekeeper_role.lower() in {
+        "proxy",
+        "frontend",
+        "worker",
+        "engine",
+        "scheduler",
+    }:
+        return settings.public_keys_dir / "trusted-oss-pubkey.asc"
 
     _get_provenance_hmac_key(settings)
 
@@ -183,6 +214,41 @@ def initialize_storage_and_keys(settings: Settings) -> Path:
         key_name=settings.gpg_key_name,
         key_email=settings.gpg_key_email,
     )
+
+
+async def sync_public_keys_from_signer(
+    settings: Settings,
+    signer_client: RemoteSignerClient,
+) -> dict[str, str]:
+    """Fetch public GPG and ML-DSA-65 keys from `gatekeeper-signer` for read-time verification."""
+    keys = await signer_client.fetch_public_keys()
+    settings.public_keys_dir.mkdir(parents=True, exist_ok=True)
+    settings.gnupghome.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(settings.gnupghome, 0o700)  # nosemgrep: python.lang.security.audit.insecure-file-permissions.insecure-file-permissions
+
+    gpg_asc = keys.get("gpg_public_key_asc", "")
+    if gpg_asc:
+        pub_path = settings.public_keys_dir / "trusted-oss-pubkey.asc"
+        pub_path.write_text(gpg_asc, encoding="utf-8")
+        env = {**os.environ, "GNUPGHOME": str(settings.gnupghome)}
+        subprocess.run(
+            ["gpg", "--batch", "--import", str(pub_path)],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    pqc_pub = keys.get("mldsa65_public_key", "")
+    if pqc_pub:
+        settings.mldsa_public_key_path.write_text(pqc_pub, encoding="utf-8")
+
+    pqc_fpr = keys.get("mldsa65_fingerprint", "")
+    if pqc_fpr:
+        (settings.public_keys_dir / "trusted-oss-mldsa65.fingerprint").write_text(
+            pqc_fpr, encoding="utf-8"
+        )
+    return keys
 
 
 async def _hourly_cve_rescan_loop(app: FastAPI) -> None:
@@ -290,9 +356,78 @@ def get_job_bus(app_instance: FastAPI, settings: Settings) -> BaseJobBus:
     """Lazily create and attach the message bus instance to app.state."""
     bus = getattr(app_instance.state, "job_bus", None)
     if bus is None:
-        bus = create_job_bus(settings.bus_url)
+        bus = create_job_bus(
+            settings.bus_url,
+            sentinel_hosts=settings.bus_sentinel_hosts,
+            sentinel_master=settings.bus_sentinel_master,
+            password=settings.bus_password,
+            stream_maxlen=settings.bus_stream_maxlen,
+            claim_idle_ms=settings.bus_claim_idle_ms,
+            max_retries=settings.bus_max_retries,
+        )
         app_instance.state.job_bus = bus
     return bus
+
+
+def get_lock_manager(app_instance: FastAPI, settings: Settings) -> LockManager:
+    """Return a Valkey-backed distributed LockManager (or local fallback in standalone mode)."""
+    mgr = getattr(app_instance.state, "lock_manager", None)
+    bus = get_job_bus(app_instance, settings)
+    if mgr is None or (mgr.is_distributed is False and bus.client is not None):
+        mgr = LockManager(bus.client)
+        app_instance.state.lock_manager = mgr
+    return mgr
+
+
+def get_state_store(app_instance: FastAPI, settings: Settings) -> DistributedStateStore:
+    """Return a cross-pod DistributedStateStore backed by Valkey when available."""
+    store = getattr(app_instance.state, "state_store", None)
+    bus = get_job_bus(app_instance, settings)
+    if store is None:
+        store = DistributedStateStore(bus.client)
+        app_instance.state.state_store = store
+    return store
+
+
+def get_object_store(app_instance: FastAPI, settings: Settings) -> BaseObjectStore:
+    """Return the configured object storage backend (filesystem or S3)."""
+    store = getattr(app_instance.state, "object_store", None)
+    if store is None:
+        store = create_object_store(settings)
+        app_instance.state.object_store = store
+    return store
+
+
+def get_scanner_client(app_instance: FastAPI, settings: Settings) -> RemoteScannerClient | None:
+    """Return configured RemoteScannerClient when delegating scans to `gatekeeper-scanner`."""
+    override = getattr(app_instance.state, "scanner_client", None)
+    if override is not None:
+        return override
+    if settings.scanner_service_url.strip():
+        client = RemoteScannerClient(
+            settings.scanner_service_url,
+            settings.internal_service_token,
+            timeout=settings.internal_service_timeout_seconds,
+        )
+        app_instance.state.scanner_client = client
+        return client
+    return None
+
+
+def get_signer_client(app_instance: FastAPI, settings: Settings) -> RemoteSignerClient | None:
+    """Return configured RemoteSignerClient when delegating signing to `gatekeeper-signer`."""
+    override = getattr(app_instance.state, "signer_client", None)
+    if override is not None:
+        return override
+    if settings.signer_service_url.strip():
+        client = RemoteSignerClient(
+            settings.signer_service_url,
+            settings.internal_service_token,
+            timeout=settings.internal_service_timeout_seconds,
+        )
+        app_instance.state.signer_client = client
+        return client
+    return None
 
 
 async def handle_engine_job(
@@ -300,7 +435,7 @@ async def handle_engine_job(
     settings: Settings,
     app_instance: FastAPI,
 ) -> dict[str, Any]:
-    """Execute a queued engine job (remediate or warm) with bounded worker concurrency."""
+    """Execute a queued engine/worker job (remediate, warm, gc, backfill_boms, jit_promote)."""
     job_type = str(job.get("job_type", ""))
     payload = job.get("payload") or {}
     if job_type == "remediate":
@@ -366,7 +501,17 @@ async def handle_engine_job(
             force=bool(payload.get("force", False)),
             deep_oci=bool(payload.get("deep_oci", True)),
             ecosystems=_parse_ecosystem_filter(payload.get("ecosystem")),
+            app_instance=app_instance,
         )
+    if job_type == "jit_promote":
+        jit_job_id = str(payload.get("jit_job_id") or job.get("job_id") or "")
+        image_uri = str(payload.get("image") or "")
+        await process_jit_promotion(jit_job_id, image_uri, settings, app_instance)
+        return await get_state_store(app_instance, settings).get_json("jit", jit_job_id) or {
+            "job_id": jit_job_id,
+            "image": image_uri,
+            "status": "completed",
+        }
     raise ValueError(f"Unsupported engine job_type: {job_type}")
 
 
@@ -374,16 +519,30 @@ async def handle_engine_job(
 async def lifespan(app: FastAPI):
     """Initialize storage directories, signing authorities, and message bus/worker."""
     settings = get_settings_from_app(app)
+    app.state.draining = False
     initialize_storage_and_keys(settings)
+
+    signer_client = get_signer_client(app, settings)
+    if signer_client is not None:
+        try:
+            await sync_public_keys_from_signer(settings, signer_client)
+        except Exception as exc:
+            logger.warning("[PROXY] Initial public key sync from signer deferred: %s", exc)
+
     bus = get_job_bus(app, settings)
     stop_event = asyncio.Event()
     rescan_task: asyncio.Task[Any] | None = None
     worker_task: asyncio.Task[Any] | None = None
     digest_task: asyncio.Task[Any] | None = None
-    if settings.gatekeeper_role != "frontend":
-        if settings.cve_rescan_interval_seconds > 0:
+    role_lower = settings.gatekeeper_role.lower()
+    if role_lower not in {"frontend", "proxy", "scanner", "signer", "scheduler"}:
+        if settings.effective_scheduler_enabled and settings.cve_rescan_interval_seconds > 0:
             rescan_task = asyncio.create_task(_hourly_cve_rescan_loop(app))
-        if os.getenv("DIGEST_ENABLED", "false").lower() in {"1", "true", "yes"}:
+        if settings.effective_scheduler_enabled and os.getenv("DIGEST_ENABLED", "false").lower() in {
+            "1",
+            "true",
+            "yes",
+        }:
             from app.notifications import run_daily_digest_loop
 
             digest_task = asyncio.create_task(
@@ -397,7 +556,7 @@ async def lifespan(app: FastAPI):
         worker_task = asyncio.create_task(
             bus.run_worker(
                 lambda job: handle_engine_job(job, settings, app),
-                consumer_name=f"engine-{settings.gatekeeper_role}",
+                consumer_name=settings.pod_name.strip() or f"engine-{role_lower}",
                 max_concurrency=settings.engine_max_concurrency,
                 stop_event=stop_event,
             )
@@ -405,6 +564,9 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
+        app.state.draining = True
+        if settings.shutdown_drain_seconds > 0:
+            await asyncio.sleep(settings.shutdown_drain_seconds)
         stop_event.set()
         for task in (rescan_task, digest_task, worker_task):
             if task is not None:
@@ -417,18 +579,44 @@ async def lifespan(app: FastAPI):
         app.state.job_bus = None
 
 
-APP_VERSION = os.environ.get("APP_VERSION", "").strip() or "1.7.0"
+APP_VERSION = os.environ.get("APP_VERSION", "").strip() or "2.0.0"
 
 app = FastAPI(
     title="Trusted OSS Supply Chain Gatekeeper",
     description=(
-        "Decoupled Frontend/Engine OSS supply chain gateway with Valkey/Redis Streams bus, "
-        "Harbor Chainguard OCI proxy cache, ClamAV antivirus inspection, Trivy/NVD vulnerability gating, "
-        "GPG/Cosign signing, and NIST FIPS 204 ML-DSA-65 Post-Quantum Cryptography dual-signing."
+        "Cloud-native Kubernetes multi-microservice OSS supply chain gateway with Valkey Sentinel/Streams bus, "
+        "isolated scanner/signer enclaves, S3/FS storage, Harbor Chainguard OCI proxy cache, "
+        "ClamAV antivirus inspection, Trivy/NVD vulnerability gating, GPG/Cosign signing, "
+        "and NIST FIPS 204 ML-DSA-65 Post-Quantum Cryptography dual-signing."
     ),
     version=APP_VERSION,
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def _topology_and_metrics_middleware(request: Request, call_next):
+    settings = get_settings(request)
+    response = await call_next(request)
+    for hdr, val in build_topology_headers(settings).items():
+        response.headers[hdr] = val
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    if request.url.path.startswith("/audit/"):
+        response.headers.setdefault("Cache-Control", "no-store")
+    route = request.scope.get("route")
+    route_path = getattr(route, "path", "__unmatched__")
+    METRICS.inc_counter(
+        "gatekeeper_requests_total",
+        {
+            "role": settings.gatekeeper_role,
+            "method": request.method,
+            "path": route_path,
+            "status": str(response.status_code),
+        },
+    )
+    return response
 
 
 class DiscoverRequest(BaseModel):
@@ -574,6 +762,29 @@ def _record_artifact_requested(
     )
 
 
+def _append_signed_provenance_record(provenance_log_path: Path, record: dict[str, Any]) -> None:
+    """Append an already-attested provenance record to provenance.jsonl safely across pods."""
+    provenance_log_path.parent.mkdir(parents=True, exist_ok=True)
+    with provenance_log_path.open("a", encoding="utf-8") as fh:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            pass
+        try:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+            fh.flush()
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+
+
+def _object_store_key_prefix(ecosystem: str, artifact_rel_path: str) -> str:
+    eco = "oci" if ecosystem.startswith("oci") else ecosystem
+    return f"{eco}/{artifact_rel_path.lstrip('/')}"
+
+
 async def quarantine_scan_sign_and_promote(
     staged_file: Path,
     dest_file: Path,
@@ -582,61 +793,15 @@ async def quarantine_scan_sign_and_promote(
     settings: Settings,
     simulated_cvss: float = 0.0,
     oci_layer_paths: list[Path] | None = None,
+    app_instance: FastAPI | None = None,
 ) -> dict[str, Any]:
     """Execute the Quarantine -> ClamAV -> CVE -> GPG + ML-DSA-65 Dual Sign -> Trusted Promotion pipeline."""
+    from app.storage import ArtifactDigests
+
+    target_app = app_instance or app
     pkg_name, pkg_version = extract_package_coordinates(ecosystem, artifact_rel_path)
-    verdict = await evaluate_artifact_security(
-        file_path=staged_file,
-        clamav_host=settings.clamav_host,
-        clamav_port=settings.clamav_port,
-        clamav_required=settings.clamav_required,
-        cvss_threshold=settings.cvss_fail_threshold,
-        simulated_cvss=simulated_cvss,
-        cve_scanner_mode=settings.cve_scanner_mode,
-        package_ecosystem=ecosystem,
-        package_name=pkg_name,
-        package_version=pkg_version,
-        trivy_required=settings.trivy_required,
-    )
-    if not verdict.passed:
-        staged_file.unlink(missing_ok=True)
-        logger.warning(
-            "[CACHE] BLOCKED ecosystem=%s artifact=%s version=%s clamav=%s cve_status=%s max_cvss=%.1f cves=%s reason=%s",
-            ecosystem,
-            artifact_rel_path,
-            pkg_version or "unknown",
-            verdict.clamav_status,
-            verdict.cve_status,
-            verdict.max_cvss,
-            ",".join(verdict.cve_ids) if verdict.cve_ids else "none",
-            verdict.reason,
-        )
-        raise HTTPException(status_code=451, detail=verdict.reason)
-
-    try:
-        sig_file = sign_artifact_detached_gpg(
-            artifact_path=staged_file,
-            gnupghome=settings.gnupghome,
-            passphrase=settings.gpg_passphrase,
-            key_id=settings.gpg_key_id or settings.gpg_key_email,
-        )
-    except SigningError as exc:
-        staged_file.unlink(missing_ok=True)
-        raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    pqc_sig_file: Path | None = None
-    if settings.pqc_signing_enabled:
-        try:
-            pqc_sig_file = sign_artifact_mldsa65(
-                artifact_path=staged_file,
-                privkey_path=settings.mldsa_private_key_path,
-            )
-        except SigningError as exc:
-            staged_file.unlink(missing_ok=True)
-            sig_file.unlink(missing_ok=True)
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
-
-    digests = compute_digests(staged_file)
+    scanner_client = get_scanner_client(target_app, settings)
+    signer_client = get_signer_client(target_app, settings)
 
     extra_sidecars: dict[str, Path] = {}
     staged_bom_cleanup: list[Path] = []
@@ -645,45 +810,220 @@ async def quarantine_scan_sign_and_promote(
     cbom_sha256 = ""
     cbom_asset_count = 0
     cbom_scan_status = ""
+    sbom_path: Path | None = None
+    cbom_path: Path | None = None
 
-    if settings.bom_generation_enabled:
+    if scanner_client is not None:
         try:
-            sbom_path, cbom_path, cbom_asset_count, cbom_scan_status = generate_artifact_boms(
+            scan_res = await scanner_client.scan_and_generate_boms(
                 staged_file=staged_file,
                 ecosystem=ecosystem,
-                pkg_name=pkg_name,
-                pkg_version=pkg_version,
                 artifact_rel_path=artifact_rel_path,
-                digests=digests,
+                simulated_cvss=simulated_cvss,
+                generate_boms=settings.bom_generation_enabled,
                 oci_layer_paths=oci_layer_paths,
             )
+        except Exception as exc:
+            staged_file.unlink(missing_ok=True)
+            logger.error("[CACHE] Remote scanner failure for %s: %s", artifact_rel_path, exc)
+            raise HTTPException(
+                status_code=502,
+                detail="Artifact scanning service unavailable",
+            ) from exc
+        clamav_status = str(scan_res.get("clamav_status", "UNKNOWN"))
+        cve_status = str(scan_res.get("cve_status", "UNKNOWN"))
+        max_cvss = float(scan_res.get("max_cvss", 0.0) or 0.0)
+        cve_ids = tuple(str(x) for x in (scan_res.get("cve_ids") or []))
+        if not scan_res.get("passed", False):
+            reason = str(scan_res.get("reason") or "Artifact rejected by scanner")
+            staged_file.unlink(missing_ok=True)
+            METRICS.inc_counter("gatekeeper_cache_events_total", {"ecosystem": ecosystem, "event": "blocked"})
+            logger.warning(
+                "[CACHE] BLOCKED ecosystem=%s artifact=%s version=%s clamav=%s cve_status=%s max_cvss=%.1f cves=%s reason=%s",
+                ecosystem,
+                artifact_rel_path,
+                pkg_version or "unknown",
+                clamav_status,
+                cve_status,
+                max_cvss,
+                ",".join(cve_ids) if cve_ids else "none",
+                reason,
+            )
+            raise HTTPException(status_code=451, detail=reason)
+
+        sha256 = str(scan_res.get("sha256") or "")
+        sha384 = str(scan_res.get("sha384") or "")
+        sha512 = str(scan_res.get("sha512") or "")
+        if sha256 and sha512:
+            digests = ArtifactDigests(sha256=sha256, sha512=sha512, sha384=sha384)
+        else:
+            digests = compute_digests(staged_file)
+
+        if settings.bom_generation_enabled and scan_res.get("sbom_b64") and scan_res.get("cbom_b64"):
+            sbom_path = staged_file.with_name(f"{staged_file.name}.sbom.cdx.json")
+            cbom_path = staged_file.with_name(f"{staged_file.name}.cbom.cdx.json")
+            sbom_path.write_bytes(base64.b64decode(scan_res["sbom_b64"]))
+            cbom_path.write_bytes(base64.b64decode(scan_res["cbom_b64"]))
             staged_bom_cleanup.extend([sbom_path, cbom_path])
-            cbom_sha256 = compute_file_sha256(cbom_path)
+            cbom_sha256 = str(scan_res.get("cbom_sha256") or compute_file_sha256(cbom_path))
+            cbom_asset_count = int(scan_res.get("cbom_asset_count") or 0)
+            cbom_scan_status = str(scan_res.get("cbom_scan_status") or "")
+    else:
+        verdict = await evaluate_artifact_security(
+            file_path=staged_file,
+            clamav_host=settings.clamav_host,
+            clamav_port=settings.clamav_port,
+            clamav_required=settings.clamav_required,
+            cvss_threshold=settings.cvss_fail_threshold,
+            simulated_cvss=simulated_cvss,
+            cve_scanner_mode=settings.cve_scanner_mode,
+            package_ecosystem=ecosystem,
+            package_name=pkg_name,
+            package_version=pkg_version,
+            trivy_required=settings.trivy_required,
+        )
+        clamav_status = verdict.clamav_status
+        cve_status = verdict.cve_status
+        max_cvss = verdict.max_cvss
+        cve_ids = verdict.cve_ids
+        METRICS.inc_counter(
+            "gatekeeper_scans_total",
+            {"ecosystem": ecosystem, "outcome": "passed" if verdict.passed else "blocked"},
+        )
+        if not verdict.passed:
+            staged_file.unlink(missing_ok=True)
+            METRICS.inc_counter("gatekeeper_cache_events_total", {"ecosystem": ecosystem, "event": "blocked"})
+            logger.warning(
+                "[CACHE] BLOCKED ecosystem=%s artifact=%s version=%s clamav=%s cve_status=%s max_cvss=%.1f cves=%s reason=%s",
+                ecosystem,
+                artifact_rel_path,
+                pkg_version or "unknown",
+                clamav_status,
+                cve_status,
+                max_cvss,
+                ",".join(cve_ids) if cve_ids else "none",
+                verdict.reason,
+            )
+            raise HTTPException(status_code=451, detail=verdict.reason)
+
+        digests = compute_digests(staged_file)
+        if settings.bom_generation_enabled:
+            try:
+                sbom_path, cbom_path, cbom_asset_count, cbom_scan_status = generate_artifact_boms(
+                    staged_file=staged_file,
+                    ecosystem=ecosystem,
+                    pkg_name=pkg_name,
+                    pkg_version=pkg_version,
+                    artifact_rel_path=artifact_rel_path,
+                    digests=digests,
+                    oci_layer_paths=oci_layer_paths,
+                )
+                staged_bom_cleanup.extend([sbom_path, cbom_path])
+                cbom_sha256 = compute_file_sha256(cbom_path)
+            except Exception as exc:
+                logger.warning(
+                    "[CACHE] BOM generation failed for %s (%s): %s",
+                    artifact_rel_path,
+                    ecosystem,
+                    exc,
+                )
+                sbom_path = None
+                cbom_path = None
+
+    pqc_sig_file: Path | None = None
+    if signer_client is not None:
+        try:
+            sig_res = await signer_client.sign_file(
+                staged_file,
+                sign_gpg=True,
+                sign_mldsa65=settings.pqc_signing_enabled,
+            )
+            sig_file = staged_file.with_name(f"{staged_file.name}.asc")
+            sig_file.write_text(sig_res["signature_gpg"], encoding="utf-8")
+            if settings.pqc_signing_enabled and sig_res.get("signature_mldsa65"):
+                pqc_sig_file = staged_file.with_name(f"{staged_file.name}.mldsa65")
+                pqc_sig_file.write_text(sig_res["signature_mldsa65"], encoding="utf-8")
+        except Exception as exc:
+            staged_file.unlink(missing_ok=True)
+            for tmp_bom in staged_bom_cleanup:
+                tmp_bom.unlink(missing_ok=True)
+            logger.error("[CACHE] Remote signer failure for %s: %s", artifact_rel_path, exc)
+            raise HTTPException(
+                status_code=502,
+                detail="Cryptographic signing service unavailable",
+            ) from exc
+    else:
+        try:
+            sig_file = sign_artifact_detached_gpg(
+                artifact_path=staged_file,
+                gnupghome=settings.gnupghome,
+                passphrase=settings.gpg_passphrase,
+                key_id=settings.gpg_key_id or settings.gpg_key_email,
+            )
+            METRICS.inc_counter("gatekeeper_signatures_total", {"algorithm": "gpg-rsa3072"})
+        except SigningError as exc:
+            staged_file.unlink(missing_ok=True)
+            for tmp_bom in staged_bom_cleanup:
+                tmp_bom.unlink(missing_ok=True)
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+        if settings.pqc_signing_enabled:
+            try:
+                pqc_sig_file = sign_artifact_mldsa65(
+                    artifact_path=staged_file,
+                    privkey_path=settings.mldsa_private_key_path,
+                )
+                METRICS.inc_counter("gatekeeper_signatures_total", {"algorithm": "ml-dsa-65"})
+            except SigningError as exc:
+                staged_file.unlink(missing_ok=True)
+                sig_file.unlink(missing_ok=True)
+                for tmp_bom in staged_bom_cleanup:
+                    tmp_bom.unlink(missing_ok=True)
+                raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    if sbom_path is not None and cbom_path is not None:
+        try:
             sbom_rel = f"{artifact_rel_path}.sbom.cdx.json"
             cbom_rel = f"{artifact_rel_path}.cbom.cdx.json"
             extra_sidecars[".sbom.cdx.json"] = sbom_path
             extra_sidecars[".cbom.cdx.json"] = cbom_path
 
             for bom_suffix, bom_file in ((".sbom.cdx.json", sbom_path), (".cbom.cdx.json", cbom_path)):
-                bom_gpg = sign_artifact_detached_gpg(
-                    artifact_path=bom_file,
-                    gnupghome=settings.gnupghome,
-                    passphrase=settings.gpg_passphrase,
-                    key_id=settings.gpg_key_id or settings.gpg_key_email,
-                )
-                extra_sidecars[f"{bom_suffix}.asc"] = bom_gpg
-                staged_bom_cleanup.append(bom_gpg)
-
-                if settings.pqc_signing_enabled:
-                    bom_pqc = sign_artifact_mldsa65(
-                        artifact_path=bom_file,
-                        privkey_path=settings.mldsa_private_key_path,
+                if signer_client is not None:
+                    bom_sig_res = await signer_client.sign_file(
+                        bom_file,
+                        sign_gpg=True,
+                        sign_mldsa65=settings.pqc_signing_enabled,
                     )
-                    extra_sidecars[f"{bom_suffix}.mldsa65"] = bom_pqc
-                    staged_bom_cleanup.append(bom_pqc)
+                    bom_gpg = bom_file.with_name(f"{bom_file.name}.asc")
+                    bom_gpg.write_text(bom_sig_res["signature_gpg"], encoding="utf-8")
+                    extra_sidecars[f"{bom_suffix}.asc"] = bom_gpg
+                    staged_bom_cleanup.append(bom_gpg)
+                    if settings.pqc_signing_enabled and bom_sig_res.get("signature_mldsa65"):
+                        bom_pqc = bom_file.with_name(f"{bom_file.name}.mldsa65")
+                        bom_pqc.write_text(bom_sig_res["signature_mldsa65"], encoding="utf-8")
+                        extra_sidecars[f"{bom_suffix}.mldsa65"] = bom_pqc
+                        staged_bom_cleanup.append(bom_pqc)
+                else:
+                    bom_gpg = sign_artifact_detached_gpg(
+                        artifact_path=bom_file,
+                        gnupghome=settings.gnupghome,
+                        passphrase=settings.gpg_passphrase,
+                        key_id=settings.gpg_key_id or settings.gpg_key_email,
+                    )
+                    extra_sidecars[f"{bom_suffix}.asc"] = bom_gpg
+                    staged_bom_cleanup.append(bom_gpg)
+
+                    if settings.pqc_signing_enabled:
+                        bom_pqc = sign_artifact_mldsa65(
+                            artifact_path=bom_file,
+                            privkey_path=settings.mldsa_private_key_path,
+                        )
+                        extra_sidecars[f"{bom_suffix}.mldsa65"] = bom_pqc
+                        staged_bom_cleanup.append(bom_pqc)
         except Exception as exc:
             logger.warning(
-                "[CACHE] BOM generation/signing failed for %s (%s): %s",
+                "[CACHE] BOM signing failed for %s (%s): %s",
                 artifact_rel_path,
                 ecosystem,
                 exc,
@@ -705,6 +1045,14 @@ async def quarantine_scan_sign_and_promote(
     for tmp_bom in staged_bom_cleanup:
         tmp_bom.unlink(missing_ok=True)
 
+    obj_store = get_object_store(target_app, settings)
+    if obj_store.backend_name != "filesystem":
+        await sync_artifact_bundle_to_store(
+            obj_store,
+            dest_file,
+            _object_store_key_prefix(ecosystem, artifact_rel_path),
+        )
+
     append_activity_event(
         settings.activity_log_path,
         source="gatekeeper",
@@ -715,35 +1063,61 @@ async def quarantine_scan_sign_and_promote(
         details=f"artifact={artifact_rel_path} sha256={digests.sha256[:12]} cbom={cbom_scan_status or 'disabled'}",
     )
 
-    record = append_provenance_record(
-        provenance_log_path=settings.provenance_log_path,
-        ecosystem=ecosystem,
-        artifact_rel_path=artifact_rel_path,
-        sha256=digests.sha256,
-        sha384=digests.sha384,
-        sha512=digests.sha512,
-        clamav_status=verdict.clamav_status,
-        cve_status=verdict.cve_status,
-        signature_file=f"{artifact_rel_path}.asc",
-        signature_file_mldsa=f"{artifact_rel_path}.mldsa65" if settings.pqc_signing_enabled else "",
-        hmac_key=_get_provenance_hmac_key(settings),
-        max_cvss=verdict.max_cvss,
-        cve_ids=verdict.cve_ids,
-        sbom_file=sbom_rel,
-        cbom_file=cbom_rel,
-        cbom_sha256=cbom_sha256,
-        cbom_asset_count=cbom_asset_count,
-        cbom_scan_status=cbom_scan_status,
-    )
+    if signer_client is not None:
+        record = await signer_client.attest_provenance(
+            {
+                "ecosystem": ecosystem,
+                "artifact_rel_path": artifact_rel_path,
+                "sha256": digests.sha256,
+                "sha384": digests.sha384,
+                "sha512": digests.sha512,
+                "clamav_status": clamav_status,
+                "cve_status": cve_status,
+                "signature_file": f"{artifact_rel_path}.asc",
+                "signature_file_mldsa": f"{artifact_rel_path}.mldsa65" if settings.pqc_signing_enabled else "",
+                "max_cvss": max_cvss,
+                "cve_ids": list(cve_ids),
+                "sbom_file": sbom_rel,
+                "cbom_file": cbom_rel,
+                "cbom_sha256": cbom_sha256,
+                "cbom_asset_count": cbom_asset_count,
+                "cbom_scan_status": cbom_scan_status,
+                "write_log": False,
+            }
+        )
+        _append_signed_provenance_record(settings.provenance_log_path, record)
+    else:
+        record = append_provenance_record(
+            provenance_log_path=settings.provenance_log_path,
+            ecosystem=ecosystem,
+            artifact_rel_path=artifact_rel_path,
+            sha256=digests.sha256,
+            sha384=digests.sha384,
+            sha512=digests.sha512,
+            clamav_status=clamav_status,
+            cve_status=cve_status,
+            signature_file=f"{artifact_rel_path}.asc",
+            signature_file_mldsa=f"{artifact_rel_path}.mldsa65" if settings.pqc_signing_enabled else "",
+            hmac_key=_get_provenance_hmac_key(settings),
+            max_cvss=max_cvss,
+            cve_ids=cve_ids,
+            sbom_file=sbom_rel,
+            cbom_file=cbom_rel,
+            cbom_sha256=cbom_sha256,
+            cbom_asset_count=cbom_asset_count,
+            cbom_scan_status=cbom_scan_status,
+        )
+
+    METRICS.inc_counter("gatekeeper_cache_events_total", {"ecosystem": ecosystem, "event": "promoted"})
     logger.info(
         "[CACHE] PROMOTED ecosystem=%s artifact=%s version=%s clamav=%s cve_status=%s max_cvss=%.1f cves=%s sha256=%s pqc=%s",
         ecosystem,
         artifact_rel_path,
         pkg_version or "unknown",
-        verdict.clamav_status,
-        verdict.cve_status,
-        verdict.max_cvss,
-        ",".join(verdict.cve_ids) if verdict.cve_ids else "none",
+        clamav_status,
+        cve_status,
+        max_cvss,
+        ",".join(cve_ids) if cve_ids else "none",
         digests.sha256[:12],
         "enabled" if settings.pqc_signing_enabled else "disabled",
     )
@@ -910,23 +1284,49 @@ async def fetch_upstream_oci_layers_for_bom(
     return layer_paths
 
 
+async def _ensure_verify_keys_synced(app_instance: FastAPI, settings: Settings) -> None:
+    """Lazy-sync public verification keys from `gatekeeper-signer` if not yet present locally."""
+    signer_client = get_signer_client(app_instance, settings)
+    if signer_client is None:
+        return
+    gpg_pub = settings.public_keys_dir / "trusted-oss-pubkey.asc"
+    pqc_pub = settings.mldsa_public_key_path
+    if not gpg_pub.is_file() or (settings.pqc_signing_enabled and not pqc_pub.is_file()):
+        try:
+            await sync_public_keys_from_signer(settings, signer_client)
+        except Exception as exc:
+            logger.warning("[PROXY] Public key sync failed: %s", exc)
+
+
 async def ensure_maven_artifact_cached(
     base_rel_path: str, settings: Settings, app_instance: FastAPI | None = None
 ) -> tuple[Path, str]:
-    """Ensure a Maven artifact is cached and GPG-signed, pulling from upstream on cache miss."""
+    """Ensure a Maven artifact is cached and GPG-signed, pulling from S3 L2 or upstream on miss."""
+    target_app = app_instance or app
     base_file = resolve_safe_relative_path(settings.trusted_maven_dir, base_rel_path)
     if base_file.exists():
         logger.info("[CACHE] HIT ecosystem=maven artifact=%s", base_rel_path)
+        METRICS.inc_counter("gatekeeper_cache_events_total", {"ecosystem": "maven", "event": "hit"})
         _record_artifact_requested(settings, "maven", base_rel_path, "HIT")
         return base_file, "HIT"
 
-    if not settings.auto_promote_clean_artifacts:
-        raise HTTPException(status_code=404, detail="Trusted Maven artifact not found")
-
-    lock = _get_artifact_lock(app_instance or app, f"maven:{base_rel_path}")
-    async with lock:
+    obj_store = get_object_store(target_app, settings)
+    lock_mgr = get_lock_manager(target_app, settings)
+    async with lock_mgr.get_lock(f"maven:{base_rel_path}"):
         if base_file.exists():
             return base_file, "HIT"
+
+        if obj_store.backend_name != "filesystem":
+            if await hydrate_artifact_bundle_from_store(
+                obj_store, _object_store_key_prefix("maven", base_rel_path), base_file
+            ):
+                logger.info("[CACHE] S3_HIT ecosystem=maven artifact=%s", base_rel_path)
+                METRICS.inc_counter("gatekeeper_cache_events_total", {"ecosystem": "maven", "event": "s3_hit"})
+                _record_artifact_requested(settings, "maven", base_rel_path, "HIT")
+                return base_file, "HIT"
+
+        if not settings.auto_promote_clean_artifacts:
+            raise HTTPException(status_code=404, detail="Trusted Maven artifact not found")
 
         upstream_urls = [
             u.strip() for u in settings.upstream_maven_url.split(",") if u.strip()
@@ -964,6 +1364,7 @@ async def ensure_maven_artifact_cached(
             ecosystem="maven",
             artifact_rel_path=base_rel_path,
             settings=settings,
+            app_instance=target_app,
         )
         _record_artifact_requested(settings, "maven", base_rel_path, "MISS")
         return base_file, "MISS"
@@ -975,22 +1376,33 @@ async def ensure_pypi_artifact_cached(
     settings: Settings,
     app_instance: FastAPI | None = None,
 ) -> tuple[Path, str]:
-    """Ensure a PyPI wheel/sdist is cached, scanned, and signed, pulling via PEP 503/691 on miss."""
+    """Ensure a PyPI wheel/sdist is cached, scanned, and signed, pulling via S3 L2 or PEP 503/691 on miss."""
+    target_app = app_instance or app
     base_rel_path = f"{norm_pkg}/{base_filename}"
     base_file = resolve_safe_relative_path(settings.trusted_pypi_dir, base_rel_path)
     if base_file.exists():
         logger.info("[CACHE] HIT ecosystem=pypi artifact=%s", base_rel_path)
+        METRICS.inc_counter("gatekeeper_cache_events_total", {"ecosystem": "pypi", "event": "hit"})
         _record_artifact_requested(settings, "pypi", base_rel_path, "HIT")
         return base_file, "HIT"
 
-    if not settings.auto_promote_clean_artifacts:
-        raise HTTPException(status_code=404, detail="Trusted PyPI artifact not found")
-
-    target_app = app_instance or app
-    lock = _get_artifact_lock(target_app, f"pypi:{base_rel_path}")
-    async with lock:
+    obj_store = get_object_store(target_app, settings)
+    lock_mgr = get_lock_manager(target_app, settings)
+    async with lock_mgr.get_lock(f"pypi:{base_rel_path}"):
         if base_file.exists():
             return base_file, "HIT"
+
+        if obj_store.backend_name != "filesystem":
+            if await hydrate_artifact_bundle_from_store(
+                obj_store, _object_store_key_prefix("pypi", base_rel_path), base_file
+            ):
+                logger.info("[CACHE] S3_HIT ecosystem=pypi artifact=%s", base_rel_path)
+                METRICS.inc_counter("gatekeeper_cache_events_total", {"ecosystem": "pypi", "event": "s3_hit"})
+                _record_artifact_requested(settings, "pypi", base_rel_path, "HIT")
+                return base_file, "HIT"
+
+        if not settings.auto_promote_clean_artifacts:
+            raise HTTPException(status_code=404, detail="Trusted PyPI artifact not found")
 
         upstream_urls = [
             u.strip() for u in settings.upstream_pypi_simple_url.split(",") if u.strip()
@@ -1045,6 +1457,7 @@ async def ensure_pypi_artifact_cached(
             ecosystem="pypi",
             artifact_rel_path=base_rel_path,
             settings=settings,
+            app_instance=target_app,
         )
         _record_artifact_requested(settings, "pypi", base_rel_path, "MISS")
         return base_file, "MISS"
@@ -1058,7 +1471,8 @@ async def ensure_oci_manifest_cached(
     cache_namespace: str = "chainguard-cache",
     app_instance: FastAPI | None = None,
 ) -> tuple[Path, str]:
-    """Ensure a Chainguard/OCI manifest is cached, scanned, and GPG-signed in Harbor storage."""
+    """Ensure a Chainguard/OCI manifest is cached, scanned, and GPG-signed in Harbor/S3 storage."""
+    target_app = app_instance or app
     rel_manifest_path = f"{repo_path}/manifests/{base_ref}"
     cache_root = (
         settings.harbor_oci_cache_dir
@@ -1068,16 +1482,29 @@ async def ensure_oci_manifest_cached(
     base_file = resolve_safe_relative_path(cache_root, rel_manifest_path)
     if base_file.exists():
         logger.info("[CACHE] HIT ecosystem=oci namespace=%s artifact=%s", cache_namespace, rel_manifest_path)
+        METRICS.inc_counter("gatekeeper_cache_events_total", {"ecosystem": "oci", "event": "hit"})
         _record_artifact_requested(settings, "oci", rel_manifest_path, "HIT")
         return base_file, "HIT"
 
-    if not settings.auto_promote_clean_artifacts:
-        raise HTTPException(status_code=404, detail="Cached OCI manifest not found")
-
-    lock = _get_artifact_lock(app_instance or app, f"oci:{cache_namespace}:{rel_manifest_path}")
-    async with lock:
+    obj_store = get_object_store(target_app, settings)
+    lock_mgr = get_lock_manager(target_app, settings)
+    async with lock_mgr.get_lock(f"oci:{cache_namespace}:{rel_manifest_path}"):
         if base_file.exists():
             return base_file, "HIT"
+
+        if obj_store.backend_name != "filesystem":
+            if await hydrate_artifact_bundle_from_store(
+                obj_store,
+                _object_store_key_prefix("oci-harbor", f"{cache_namespace}/{rel_manifest_path}"),
+                base_file,
+            ):
+                logger.info("[CACHE] S3_HIT ecosystem=oci namespace=%s artifact=%s", cache_namespace, rel_manifest_path)
+                METRICS.inc_counter("gatekeeper_cache_events_total", {"ecosystem": "oci", "event": "s3_hit"})
+                _record_artifact_requested(settings, "oci", rel_manifest_path, "HIT")
+                return base_file, "HIT"
+
+        if not settings.auto_promote_clean_artifacts:
+            raise HTTPException(status_code=404, detail="Cached OCI manifest not found")
 
         upstream_url = upstream_base_url or settings.upstream_chainguard_url
         manifest_bytes = await fetch_upstream_oci_manifest(
@@ -1108,6 +1535,7 @@ async def ensure_oci_manifest_cached(
                 artifact_rel_path=f"{cache_namespace}/{rel_manifest_path}",
                 settings=settings,
                 oci_layer_paths=oci_layer_paths,
+                app_instance=target_app,
             )
         finally:
             shutil.rmtree(layer_dir, ignore_errors=True)
@@ -1120,17 +1548,95 @@ async def healthz(
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> dict[str, Any]:
-    """Liveness and readiness probe."""
+    """Liveness and topology-aware health probe."""
     pubkey = settings.public_keys_dir / "trusted-oss-pubkey.asc"
     bus = get_job_bus(request.app, settings)
+    obj_store = get_object_store(request.app, settings)
     return {
         "status": "ok",
         "version": request.app.version,
         "role": settings.gatekeeper_role,
         "bus_backend": bus.backend_name,
+        "storage_backend": obj_store.backend_name,
         "signing_authority_ready": pubkey.exists(),
         "cvss_fail_threshold": settings.cvss_fail_threshold,
+        "topology": build_topology_info(settings),
+        "microservices": {
+            "scanner_remote": bool(settings.scanner_service_url.strip()),
+            "signer_remote": bool(settings.signer_service_url.strip()),
+        },
     }
+
+
+@app.api_route("/startupz", methods=["GET", "HEAD"])
+async def startupz(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> dict[str, str]:
+    """Kubernetes startup probe."""
+    return {
+        "status": "started",
+        "role": settings.gatekeeper_role,
+        "version": request.app.version,
+    }
+
+
+@app.api_route("/readyz", methods=["GET", "HEAD"])
+async def readyz(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> JSONResponse:
+    """Kubernetes readiness probe validating drain status, bus, backing services, and keys."""
+    if getattr(request.app.state, "draining", False):
+        return JSONResponse(status_code=503, content={"status": "draining"})
+
+    await _ensure_verify_keys_synced(request.app, settings)
+    pubkey = settings.public_keys_dir / "trusted-oss-pubkey.asc"
+    bus = get_job_bus(request.app, settings)
+    bus_ok = await bus.ping()
+    scanner_client = get_scanner_client(request.app, settings)
+    signer_client = get_signer_client(request.app, settings)
+    scanner_ok = await scanner_client.check_ready() if scanner_client else True
+    signer_ok = await signer_client.check_ready() if signer_client else True
+    obj_store = get_object_store(request.app, settings)
+    store_ok = await obj_store.health_check()
+
+    checks = {
+        "signing_authority_ready": pubkey.exists(),
+        "bus_ready": bus_ok,
+        "scanner_ready": scanner_ok,
+        "signer_ready": signer_ok,
+        "storage_ready": store_ok,
+    }
+    all_ready = all(checks.values())
+    return JSONResponse(
+        status_code=200 if all_ready else 503,
+        content={"status": "ready" if all_ready else "not_ready", "checks": checks},
+    )
+
+
+@app.get("/metrics", response_class=PlainTextResponse)
+async def prometheus_metrics(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> PlainTextResponse:
+    """Prometheus 0.0.4 metrics endpoint."""
+    bus = get_job_bus(request.app, settings)
+    qmetrics = await bus.queue_metrics()
+    METRICS.set_gauge(
+        "gatekeeper_bus_stream_length",
+        {"backend": bus.backend_name},
+        float(qmetrics.get("stream_length", 0)),
+    )
+    METRICS.set_gauge(
+        "gatekeeper_bus_dlq_length",
+        {"backend": bus.backend_name},
+        float(qmetrics.get("dlq_length", 0)),
+    )
+    return PlainTextResponse(
+        METRICS.render_prometheus(),
+        media_type="text/plain; version=0.0.4; charset=utf-8",
+    )
 
 
 @app.api_route("/v2/", methods=["GET", "HEAD"])
@@ -1147,6 +1653,7 @@ async def oci_v2_root() -> JSONResponse:
 async def get_chainguard_cached_manifest(
     repo_path: str,
     reference: str,
+    request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> FileResponse:
     """Serve and cache Chainguard OCI manifests (e.g., chainguard/jre, chainguard/python) with GPG signing."""
@@ -1177,12 +1684,13 @@ async def get_chainguard_cached_manifest(
             break
 
     base_file, cache_status = await ensure_oci_manifest_cached(
-        repo_path=repo_path, base_ref=base_ref, settings=settings
+        repo_path=repo_path, base_ref=base_ref, settings=settings, app_instance=request.app
     )
 
     if not requested_file.exists():
         raise HTTPException(status_code=404, detail="Cached OCI manifest companion not found")
 
+    await _ensure_verify_keys_synced(request.app, settings)
     base_sig = base_file.with_name(f"{base_file.name}.asc")
     if requested_file.name.endswith(".mldsa65") and settings.pqc_signing_enabled:
         target_for_sig = requested_file.with_name(requested_file.name[: -len(".mldsa65")])
@@ -1273,6 +1781,7 @@ async def get_virtual_oci_manifest(
     if not requested_file.exists():
         raise HTTPException(status_code=404, detail="Cached OCI manifest companion not found")
 
+    await _ensure_verify_keys_synced(request.app, settings)
     base_sig = base_file.with_name(f"{base_file.name}.asc")
     if requested_file.name.endswith(".mldsa65") and settings.pqc_signing_enabled:
         target_for_sig = requested_file.with_name(requested_file.name[: -len(".mldsa65")])
@@ -1562,7 +2071,7 @@ async def warm_seed_catalog(
     require_admin_token(x_gatekeeper_token, settings)
 
     params = body or WarmRequest()
-    should_enqueue = wait is False or (wait is None and settings.gatekeeper_role == "frontend")
+    should_enqueue = wait is False or (wait is None and settings.is_proxy_role)
     if should_enqueue:
         bus = get_job_bus(request.app, settings)
         job = await bus.enqueue("warm", params.model_dump())
@@ -2386,21 +2895,43 @@ async def remediate_vulnerable_components(
                 clean_count += 1
                 if is_unscanned:
                     digests = compute_digests(path)
-                    append_provenance_record(
-                        provenance_log_path=settings.provenance_log_path,
-                        ecosystem=eco,
-                        artifact_rel_path=prov_key,
-                        sha256=digests.sha256,
-                        sha384=digests.sha384,
-                        sha512=digests.sha512,
-                        clamav_status=str(prov_rec.get("clamav_status") or "RESCAN_CLEAN"),
-                        cve_status=f"CLEAN (max CVSS {max_cvss:.1f} < {settings.cvss_fail_threshold:.1f}) [{cve_status}]",
-                        signature_file=f"{prov_key}.asc",
-                        signature_file_mldsa=f"{prov_key}.mldsa65" if path.with_name(f"{path.name}.mldsa65").exists() else "",
-                        hmac_key=_get_provenance_hmac_key(settings),
-                        max_cvss=max_cvss,
-                        cve_ids=cve_ids,
-                    )
+                    signer_client = get_signer_client(app_instance, settings)
+                    cve_msg = f"CLEAN (max CVSS {max_cvss:.1f} < {settings.cvss_fail_threshold:.1f}) [{cve_status}]"
+                    pqc_file = f"{prov_key}.mldsa65" if path.with_name(f"{path.name}.mldsa65").exists() else ""
+                    if signer_client is not None:
+                        rec = await signer_client.attest_provenance(
+                            {
+                                "ecosystem": eco,
+                                "artifact_rel_path": prov_key,
+                                "sha256": digests.sha256,
+                                "sha384": digests.sha384,
+                                "sha512": digests.sha512,
+                                "clamav_status": str(prov_rec.get("clamav_status") or "RESCAN_CLEAN"),
+                                "cve_status": cve_msg,
+                                "signature_file": f"{prov_key}.asc",
+                                "signature_file_mldsa": pqc_file,
+                                "max_cvss": max_cvss,
+                                "cve_ids": cve_ids,
+                                "write_log": False,
+                            }
+                        )
+                        _append_signed_provenance_record(settings.provenance_log_path, rec)
+                    else:
+                        append_provenance_record(
+                            provenance_log_path=settings.provenance_log_path,
+                            ecosystem=eco,
+                            artifact_rel_path=prov_key,
+                            sha256=digests.sha256,
+                            sha384=digests.sha384,
+                            sha512=digests.sha512,
+                            clamav_status=str(prov_rec.get("clamav_status") or "RESCAN_CLEAN"),
+                            cve_status=cve_msg,
+                            signature_file=f"{prov_key}.asc",
+                            signature_file_mldsa=pqc_file,
+                            hmac_key=_get_provenance_hmac_key(settings),
+                            max_cvss=max_cvss,
+                            cve_ids=cve_ids,
+                        )
                 return
 
             upgrade = await _try_upgrade_component(
@@ -2508,7 +3039,7 @@ async def remediate_catalog_endpoint(
 ) -> Any:
     """Rescan cached components and upgrade vulnerable versions to clean 'latest' (async via bus in frontend role)."""
     require_admin_token(x_gatekeeper_token, settings)
-    should_enqueue = wait is False or (wait is None and settings.gatekeeper_role == "frontend")
+    should_enqueue = wait is False or (wait is None and settings.is_proxy_role)
     if should_enqueue:
         bus = get_job_bus(request.app, settings)
         job = await bus.enqueue(
@@ -2567,7 +3098,7 @@ async def gc_catalog_endpoint(
 ) -> Any:
     """Garbage-collect cached versions unused for > max_unused_days (default 90d), or optional keep_versions."""
     require_admin_token(x_gatekeeper_token, settings)
-    should_enqueue = wait is False or (wait is None and settings.gatekeeper_role == "frontend")
+    should_enqueue = wait is False or (wait is None and settings.is_proxy_role)
     if should_enqueue:
         bus = get_job_bus(request.app, settings)
         job = await bus.enqueue(
@@ -2708,6 +3239,7 @@ async def get_activity_log(
 async def ingest_artifact(
     ecosystem: str,
     artifact_path: str,
+    request: Request,
     file: Annotated[UploadFile, File(...)],
     settings: Annotated[Settings, Depends(get_settings)],
     x_gatekeeper_token: Annotated[str | None, Header()] = None,
@@ -2754,6 +3286,7 @@ async def ingest_artifact(
         artifact_rel_path=artifact_path,
         settings=settings,
         simulated_cvss=x_simulated_cvss if settings.allow_simulated_cvss else 0.0,
+        app_instance=request.app,
     )
     return JSONResponse(status_code=201, content=record)
 
@@ -2799,6 +3332,7 @@ async def _serve_maven_artifact(
     if not requested_file.exists():
         raise HTTPException(status_code=404, detail="Trusted artifact not found")
 
+    await _ensure_verify_keys_synced(request.app, settings)
     base_sig = base_file.with_name(f"{base_file.name}.asc")
     if requested_file.name.endswith(".mldsa65") and settings.pqc_signing_enabled:
         target_for_sig = requested_file.with_name(requested_file.name[: -len(".mldsa65")])
@@ -2921,6 +3455,7 @@ async def _serve_pypi_package_file(
     if not requested_file.exists():
         raise HTTPException(status_code=404, detail="Trusted PyPI artifact not found")
 
+    await _ensure_verify_keys_synced(request.app, settings)
     base_sig = base_file.with_name(f"{base_file.name}.asc")
     if requested_file.name.endswith(".mldsa65") and settings.pqc_signing_enabled:
         target_for_sig = requested_file.with_name(requested_file.name[: -len(".mldsa65")])
@@ -2972,6 +3507,16 @@ MAX_JIT_PROMOTION_JOBS = 500
 JIT_PROMOTION_JOBS: dict[str, dict[str, Any]] = {}
 
 
+async def _update_jit_job(
+    app_instance: FastAPI,
+    settings: Settings,
+    job_id: str,
+    data: dict[str, Any],
+) -> None:
+    JIT_PROMOTION_JOBS[job_id] = dict(data)
+    await get_state_store(app_instance, settings).set_json("jit", job_id, data)
+
+
 async def process_jit_promotion(
     job_id: str,
     image_uri: str,
@@ -2979,17 +3524,25 @@ async def process_jit_promotion(
     app_instance: FastAPI,
 ) -> None:
     """Process a JIT OCI promotion request: validate trusted source, fetch, scan, sign, and cache."""
+    state: dict[str, Any] = {
+        "image": image_uri,
+        "status": "queued",
+        "progress": "Waiting in queue",
+        "error": None,
+    }
     try:
         parts = image_uri.split("/", 1)
         if len(parts) != 2 or not parts[0] or not parts[1]:
-            JIT_PROMOTION_JOBS[job_id]["status"] = "failed"
-            JIT_PROMOTION_JOBS[job_id]["error"] = f"Invalid image URI: {image_uri}"
+            state["status"] = "failed"
+            state["error"] = f"Invalid image URI: {image_uri}"
+            await _update_jit_job(app_instance, settings, job_id, state)
             return
 
         registry, repo_and_ref = parts
         if registry not in settings.trusted_sources:
-            JIT_PROMOTION_JOBS[job_id]["status"] = "failed"
-            JIT_PROMOTION_JOBS[job_id]["error"] = f"Registry {registry} is not in trusted_sources."
+            state["status"] = "failed"
+            state["error"] = f"Registry {registry} is not in trusted_sources."
+            await _update_jit_job(app_instance, settings, job_id, state)
             return
 
         if ":" in repo_and_ref.rsplit("/", 1)[-1]:
@@ -2997,8 +3550,9 @@ async def process_jit_promotion(
         else:
             repo_path, reference = repo_and_ref, "latest"
 
-        JIT_PROMOTION_JOBS[job_id]["status"] = "processing"
-        JIT_PROMOTION_JOBS[job_id]["progress"] = "Fetching, scanning, and signing..."
+        state["status"] = "processing"
+        state["progress"] = "Fetching, scanning, and signing..."
+        await _update_jit_job(app_instance, settings, job_id, state)
 
         upstream_url = (
             settings.upstream_chainguard_url
@@ -3015,12 +3569,14 @@ async def process_jit_promotion(
             app_instance=app_instance,
         )
 
-        JIT_PROMOTION_JOBS[job_id]["status"] = "completed"
-        JIT_PROMOTION_JOBS[job_id]["progress"] = "Promoted"
+        state["status"] = "completed"
+        state["progress"] = "Promoted"
+        await _update_jit_job(app_instance, settings, job_id, state)
     except Exception as exc:
         logger.error("JIT Promotion failed for %s: %s", job_id, exc)
-        JIT_PROMOTION_JOBS[job_id]["status"] = "failed"
-        JIT_PROMOTION_JOBS[job_id]["error"] = str(exc)
+        state["status"] = "failed"
+        state["error"] = str(exc)
+        await _update_jit_job(app_instance, settings, job_id, state)
 
 
 @app.post("/request-artifact")
@@ -3046,13 +3602,19 @@ async def request_artifact(
     while len(JIT_PROMOTION_JOBS) >= MAX_JIT_PROMOTION_JOBS:
         oldest_key = next(iter(JIT_PROMOTION_JOBS))
         JIT_PROMOTION_JOBS.pop(oldest_key, None)
-    JIT_PROMOTION_JOBS[job_id] = {
+    initial_state = {
         "image": image_uri,
         "status": "queued",
         "progress": "Waiting in queue",
         "error": None,
     }
-    asyncio.create_task(process_jit_promotion(job_id, image_uri, settings, request.app))
+    await _update_jit_job(request.app, settings, job_id, initial_state)
+
+    bus = get_job_bus(request.app, settings)
+    if settings.is_proxy_role and bus.backend_name != "memory":
+        await bus.enqueue("jit_promote", {"jit_job_id": job_id, "image": image_uri})
+    else:
+        asyncio.create_task(process_jit_promotion(job_id, image_uri, settings, request.app))
 
     return JSONResponse(
         status_code=202,
@@ -3067,12 +3629,15 @@ async def request_artifact(
 @app.get("/status/{job_id}")
 async def get_jit_status(
     job_id: str,
+    request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
     x_gatekeeper_token: Annotated[str | None, Header()] = None,
 ) -> JSONResponse:
     """Poll the status of a JIT promotion request."""
     require_admin_token(x_gatekeeper_token, settings)
-    job = JIT_PROMOTION_JOBS.get(job_id)
+    job = await get_state_store(request.app, settings).get_json("jit", job_id)
+    if job is None:
+        job = JIT_PROMOTION_JOBS.get(job_id)
     if not job:
         raise HTTPException(status_code=404, detail="Job ID not found")
     return JSONResponse(content=job)
@@ -3164,6 +3729,7 @@ async def backfill_cached_boms(
     force: bool = False,
     deep_oci: bool = True,
     ecosystems: set[str] | None = None,
+    app_instance: FastAPI | None = None,
 ) -> dict[str, Any]:
     """Generate and dual-sign CycloneDX 1.6 SBOM/CBOM sidecars for existing cached artifacts."""
     scanned = 0
@@ -3263,18 +3829,33 @@ async def backfill_cached_boms(
                         digests=digests,
                         oci_layer_paths=oci_layer_paths or None,
                     )
+                    signer_client = get_signer_client(app_instance or app, settings)
                     for bom_p in (sbom_p, cbom_p):
-                        sign_artifact_detached_gpg(
-                            artifact_path=bom_p,
-                            gnupghome=settings.gnupghome,
-                            passphrase=settings.gpg_passphrase,
-                            key_id=settings.gpg_key_id or settings.gpg_key_email,
-                        )
-                        if settings.pqc_signing_enabled:
-                            sign_artifact_mldsa65(
-                                artifact_path=bom_p,
-                                privkey_path=settings.mldsa_private_key_path,
+                        if signer_client is not None:
+                            bom_sig_res = await signer_client.sign_file(
+                                bom_p,
+                                sign_gpg=True,
+                                sign_mldsa65=settings.pqc_signing_enabled,
                             )
+                            bom_p.with_name(f"{bom_p.name}.asc").write_text(
+                                bom_sig_res["signature_gpg"], encoding="utf-8"
+                            )
+                            if settings.pqc_signing_enabled and bom_sig_res.get("signature_mldsa65"):
+                                bom_p.with_name(f"{bom_p.name}.mldsa65").write_text(
+                                    bom_sig_res["signature_mldsa65"], encoding="utf-8"
+                                )
+                        else:
+                            sign_artifact_detached_gpg(
+                                artifact_path=bom_p,
+                                gnupghome=settings.gnupghome,
+                                passphrase=settings.gpg_passphrase,
+                                key_id=settings.gpg_key_id or settings.gpg_key_email,
+                            )
+                            if settings.pqc_signing_enabled:
+                                sign_artifact_mldsa65(
+                                    artifact_path=bom_p,
+                                    privkey_path=settings.mldsa_private_key_path,
+                                )
                     generated += 1
                 except Exception as exc:
                     errors.append(f"{ecosystem}/{file_path.name}: {exc}")
@@ -3404,7 +3985,7 @@ async def trigger_backfill_boms(
     """
     require_admin_token(x_gatekeeper_token, settings)
     eco_filter = _parse_ecosystem_filter(ecosystem)
-    if not wait or settings.gatekeeper_role == "frontend":
+    if not wait or settings.is_proxy_role:
         bus = get_job_bus(request.app, settings)
         job = await bus.enqueue(
             "backfill_boms",
@@ -3419,6 +4000,7 @@ async def trigger_backfill_boms(
         force=force,
         deep_oci=deep_oci,
         ecosystems=eco_filter,
+        app_instance=request.app,
     )
     return JSONResponse(content=summary)
 

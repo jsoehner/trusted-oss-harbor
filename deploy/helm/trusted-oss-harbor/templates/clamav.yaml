@@ -1,0 +1,121 @@
+{{- if .Values.clamav.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "trusted-oss.fullname" . }}-clamav
+  labels:
+    {{- include "trusted-oss.labels" . | nindent 4 }}
+    app.kubernetes.io/component: clamav
+spec:
+  replicas: {{ .Values.clamav.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: clamav
+  template:
+    metadata:
+      labels:
+        {{- include "trusted-oss.labels" . | nindent 8 }}
+        app.kubernetes.io/component: clamav
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 101
+        seccompProfile:
+          type: RuntimeDefault
+      {{- include "trusted-oss.topologySpread" (list "clamav" .) | nindent 6 }}
+      containers:
+        - name: clamav
+          image: {{ .Values.clamav.image }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: clamd
+              containerPort: 3310
+          startupProbe:
+            tcpSocket:
+              port: clamd
+            failureThreshold: 30
+            periodSeconds: 5
+          readinessProbe:
+            tcpSocket:
+              port: clamd
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: clamd
+            periodSeconds: 30
+          resources:
+            {{- toYaml .Values.clamav.resources | nindent 12 }}
+          volumeMounts:
+            - name: clamav-db
+              mountPath: /var/lib/clamav
+      volumes:
+        - name: clamav-db
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trusted-oss.fullname" . }}-clamav
+  labels:
+    {{- include "trusted-oss.labels" . | nindent 4 }}
+    app.kubernetes.io/component: clamav
+spec:
+  type: ClusterIP
+  {{- if .Values.global.topology.zoneAwareRouting }}
+  trafficDistribution: {{ .Values.clamav.service.trafficDistribution }}
+  {{- end }}
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: clamav
+  ports:
+    - name: clamd
+      port: {{ .Values.clamav.service.port }}
+      targetPort: clamd
+{{- if .Values.clamav.autoscaling.enabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ include "trusted-oss.fullname" . }}-clamav
+  labels:
+    {{- include "trusted-oss.labels" . | nindent 4 }}
+    app.kubernetes.io/component: clamav
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ include "trusted-oss.fullname" . }}-clamav
+  minReplicas: {{ .Values.clamav.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.clamav.autoscaling.maxReplicas }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.clamav.autoscaling.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- if .Values.clamav.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "trusted-oss.fullname" . }}-clamav
+  labels:
+    {{- include "trusted-oss.labels" . | nindent 4 }}
+    app.kubernetes.io/component: clamav
+spec:
+  minAvailable: {{ .Values.clamav.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: clamav
+{{- end }}
+{{- end }}

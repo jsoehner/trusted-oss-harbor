@@ -93,6 +93,12 @@ class Settings(BaseSettings):
     )
     gatekeeper_role: str = Field(default="all", alias="GATEKEEPER_ROLE")
     bus_url: str = Field(default="", alias="BUS_URL")
+    bus_sentinel_hosts: str = Field(default="", alias="BUS_SENTINEL_HOSTS")
+    bus_sentinel_master: str = Field(default="mymaster", alias="BUS_SENTINEL_MASTER")
+    bus_password: str = Field(default="", alias="BUS_PASSWORD")
+    bus_stream_maxlen: int = Field(default=10000, alias="BUS_STREAM_MAXLEN")
+    bus_claim_idle_ms: int = Field(default=300000, alias="BUS_CLAIM_IDLE_MS")
+    bus_max_retries: int = Field(default=3, alias="BUS_MAX_RETRIES")
     engine_max_concurrency: int = Field(default=2, alias="ENGINE_MAX_CONCURRENCY")
     trusted_sources: list[str] = Field(
         default=["cgr.dev", "docker.io", "ghcr.io", "quay.io"],
@@ -101,6 +107,49 @@ class Settings(BaseSettings):
     vuln_alert_webhook_url: str = Field(default="", alias="VULN_ALERT_WEBHOOK_URL")
     vuln_alert_webhook_secret: str = Field(default="", alias="VULN_ALERT_WEBHOOK_SECRET")
     vuln_alert_immediate_email: bool = Field(default=False, alias="VULN_ALERT_IMMEDIATE_EMAIL")
+
+    # Kubernetes Topology (populated via Downward API)
+    topology_region: str = Field(default="local", alias="TOPOLOGY_REGION")
+    topology_zone: str = Field(default="local-a", alias="TOPOLOGY_ZONE")
+    pod_name: str = Field(default="", alias="POD_NAME")
+    node_name: str = Field(default="", alias="NODE_NAME")
+
+    # Microservice Delegation & Zero-Trust Internal Authentication
+    scanner_service_url: str = Field(default="", alias="SCANNER_SERVICE_URL")
+    signer_service_url: str = Field(default="", alias="SIGNER_SERVICE_URL")
+    internal_service_token: str = Field(default="", alias="INTERNAL_SERVICE_TOKEN")
+    internal_service_timeout_seconds: float = Field(
+        default=120.0, alias="INTERNAL_SERVICE_TIMEOUT_SECONDS"
+    )
+
+    # HA Leader Election, Graceful Drain, & Ephemeral Keyring
+    scheduler_enabled: bool | None = Field(default=None, alias="SCHEDULER_ENABLED")
+    leader_lease_ttl_seconds: int = Field(default=60, alias="LEADER_LEASE_TTL_SECONDS")
+    shutdown_drain_seconds: float = Field(default=0.0, alias="SHUTDOWN_DRAIN_SECONDS")
+    worker_health_port: int = Field(default=0, alias="WORKER_HEALTH_PORT")
+    gnupg_ephemeral_copy: bool = Field(default=False, alias="GNUPG_EPHEMERAL_COPY")
+
+    # Pluggable Object Storage (Multi-AZ / Multi-Region Active-Active)
+    storage_backend: str = Field(default="filesystem", alias="STORAGE_BACKEND")
+    s3_endpoint_url: str = Field(default="", alias="S3_ENDPOINT_URL")
+    s3_bucket: str = Field(default="", alias="S3_BUCKET")
+    s3_region: str = Field(default="us-east-1", alias="S3_REGION")
+    s3_prefix: str = Field(default="trusted-oss", alias="S3_PREFIX")
+    s3_access_key_id: str = Field(default="", alias="S3_ACCESS_KEY_ID")
+    s3_secret_access_key: str = Field(default="", alias="S3_SECRET_ACCESS_KEY")
+    s3_use_path_style: bool = Field(default=True, alias="S3_USE_PATH_STYLE")
+
+    @property
+    def effective_scheduler_enabled(self) -> bool:
+        """Determine whether this process should run background scheduler loops."""
+        if self.scheduler_enabled is not None:
+            return self.scheduler_enabled
+        return self.gatekeeper_role.lower() in {"all", "engine", "scheduler"}
+
+    @property
+    def is_proxy_role(self) -> bool:
+        """Return True when serving HTTP traffic without inline background worker loops."""
+        return self.gatekeeper_role.lower() in {"frontend", "proxy"}
 
     @model_validator(mode="after")
     def resolve_dynamic_paths(self) -> "Settings":

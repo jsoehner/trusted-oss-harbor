@@ -1,4 +1,4 @@
-.PHONY: help init-storage generate-keys sync-nvd bootstrap-harbor up down logs test verify-e2e iscsi-roadmap-dryrun build-appliance run-appliance push-appliance discover-catalog warm-catalog catalog-storage catalog-frontend
+.PHONY: help init-storage generate-keys sync-nvd bootstrap-harbor up down logs up-microservices down-microservices build-microservices validate-k8s test verify-e2e iscsi-roadmap-dryrun build-appliance run-appliance push-appliance discover-catalog warm-catalog catalog-storage catalog-frontend
 
 SHELL := /usr/bin/bash
 include .env.example
@@ -28,6 +28,20 @@ down: ## Stop all Trusted OSS services
 
 logs: ## Tail logs from all Trusted OSS services
 	docker compose logs -f
+
+up-microservices: ## Start v2.0.0 5-microservice Gatekeeper stack locally
+	docker compose -f docker-compose.microservices.yml up -d --build
+
+down-microservices: ## Stop v2.0.0 5-microservice Gatekeeper stack
+	docker compose -f docker-compose.microservices.yml down
+
+build-microservices: ## Build all v2.0.0 microservice container targets
+	for target in proxy scanner signer worker scheduler; do \
+		docker build -f gatekeeper/Dockerfile --target $$target -t ghcr.io/jsoehner/trusted-oss-gatekeeper-$$target:$$(cat VERSION) gatekeeper; \
+	done
+
+validate-k8s: ## Validate Helm chart values and Kustomize YAML manifests
+	python3 -c "import glob, yaml; files=glob.glob('deploy/kustomize/**/*.yaml', recursive=True); [list(yaml.safe_load_all(open(f))) for f in files]; print(f'Validated {len(files)} Kustomize YAML manifests')"
 
 test: ## Run unit and integration test suite for the Quarantine-Scan-Sign Gatekeeper
 	pytest gatekeeper/tests -v

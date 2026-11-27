@@ -1,0 +1,107 @@
+{{- if .Values.scheduler.enabled }}
+{{- if eq .Values.scheduler.mode "cronjob" }}
+{{- $jobs := list (dict "name" "rescan" "schedule" .Values.scheduler.rescanSchedule "task" "rescan") (dict "name" "gc" "schedule" .Values.scheduler.gcSchedule "task" "gc") (dict "name" "digest" "schedule" .Values.scheduler.digestSchedule "task" "digest") }}
+{{- range $job := $jobs }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "trusted-oss.fullname" $ }}-scheduler-{{ $job.name }}
+  labels:
+    {{- include "trusted-oss.labels" $ | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+spec:
+  schedule: {{ $job.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            {{- include "trusted-oss.labels" $ | nindent 12 }}
+            app.kubernetes.io/component: scheduler
+        spec:
+          serviceAccountName: {{ include "trusted-oss.fullname" $ }}-scheduler
+          restartPolicy: OnFailure
+          securityContext:
+            {{- toYaml $.Values.podSecurityContext | nindent 12 }}
+          containers:
+            - name: scheduler
+              image: "{{ $.Values.global.imageRegistry }}/{{ $.Values.scheduler.image.repository }}:{{ $.Values.scheduler.image.tag }}"
+              imagePullPolicy: {{ $.Values.global.imagePullPolicy }}
+              securityContext:
+                {{- toYaml $.Values.containerSecurityContext | nindent 16 }}
+              args: ["python", "-m", "app.scheduler", "--once", {{ $job.task | quote }}]
+              env:
+                - name: GATEKEEPER_ROLE
+                  value: "scheduler"
+                - name: DIGEST_FRONTEND_URL
+                  value: "http://{{ include "trusted-oss.fullname" $ }}-proxy:{{ $.Values.proxy.service.port }}"
+                {{- include "trusted-oss.downwardEnv" $ | nindent 16 }}
+              envFrom:
+                - configMapRef:
+                    name: {{ include "trusted-oss.fullname" $ }}-config
+                - secretRef:
+                    name: {{ include "trusted-oss.secretName" $ }}
+              resources:
+                {{- toYaml $.Values.scheduler.resources | nindent 16 }}
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}
+{{- end }}
+{{- else }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "trusted-oss.fullname" . }}-scheduler
+  labels:
+    {{- include "trusted-oss.labels" . | nindent 4 }}
+    app.kubernetes.io/component: scheduler
+spec:
+  replicas: {{ .Values.scheduler.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: scheduler
+  template:
+    metadata:
+      labels:
+        {{- include "trusted-oss.labels" . | nindent 8 }}
+        app.kubernetes.io/component: scheduler
+    spec:
+      serviceAccountName: {{ include "trusted-oss.fullname" . }}-scheduler
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "trusted-oss.topologySpread" (list "scheduler" .) | nindent 6 }}
+      containers:
+        - name: scheduler
+          image: "{{ .Values.global.imageRegistry }}/{{ .Values.scheduler.image.repository }}:{{ .Values.scheduler.image.tag }}"
+          imagePullPolicy: {{ .Values.global.imagePullPolicy }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: GATEKEEPER_ROLE
+              value: "scheduler"
+            - name: SCHEDULER_ENABLED
+              value: "true"
+            {{- include "trusted-oss.downwardEnv" . | nindent 12 }}
+          envFrom:
+            - configMapRef:
+                name: {{ include "trusted-oss.fullname" . }}-config
+            - secretRef:
+                name: {{ include "trusted-oss.secretName" . }}
+          resources:
+            {{- toYaml .Values.scheduler.resources | nindent 12 }}
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+{{- end }}
+{{- end }}

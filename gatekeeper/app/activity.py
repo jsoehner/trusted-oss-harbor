@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import fcntl
 import json
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,18 @@ def append_activity_event(
 
     activity_log_path.parent.mkdir(parents=True, exist_ok=True)
     with activity_log_path.open("a", encoding="utf-8") as fh:
-        fh.write(json.dumps(record) + "\n")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except OSError:
+            pass
+        try:
+            fh.write(json.dumps(record) + "\n")
+            fh.flush()
+        finally:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
     return record
 
 

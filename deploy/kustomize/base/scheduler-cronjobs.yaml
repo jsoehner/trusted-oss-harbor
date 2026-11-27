@@ -1,0 +1,99 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: gatekeeper-scheduler-rescan
+  namespace: trusted-oss
+  labels:
+    app.kubernetes.io/component: scheduler
+spec:
+  schedule: "0 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/part-of: trusted-oss-harbor
+            app.kubernetes.io/component: scheduler
+        spec:
+          serviceAccountName: gatekeeper-scheduler
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: scheduler
+              image: ghcr.io/jsoehner/trusted-oss-gatekeeper:2.0.0
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              env:
+                - name: GATEKEEPER_ROLE
+                  value: "scheduler"
+              args: ["python", "-m", "app.scheduler", "--once", "rescan"]
+              envFrom:
+                - configMapRef:
+                    name: gatekeeper-config
+                - secretRef:
+                    name: gatekeeper-secrets
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: gatekeeper-scheduler-gc
+  namespace: trusted-oss
+  labels:
+    app.kubernetes.io/component: scheduler
+spec:
+  schedule: "30 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/part-of: trusted-oss-harbor
+            app.kubernetes.io/component: scheduler
+        spec:
+          serviceAccountName: gatekeeper-scheduler
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: scheduler
+              image: ghcr.io/jsoehner/trusted-oss-gatekeeper:2.0.0
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              env:
+                - name: GATEKEEPER_ROLE
+                  value: "scheduler"
+              args: ["python", "-m", "app.scheduler", "--once", "gc"]
+              envFrom:
+                - configMapRef:
+                    name: gatekeeper-config
+                - secretRef:
+                    name: gatekeeper-secrets
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}

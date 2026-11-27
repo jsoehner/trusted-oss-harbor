@@ -1,0 +1,174 @@
+{{- if .Values.valkey.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trusted-oss.fullname" . }}-valkey-headless
+  labels:
+    {{- include "trusted-oss.labels" . | nindent 4 }}
+    app.kubernetes.io/component: valkey
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: valkey
+  ports:
+    - name: valkey
+      port: 6379
+    - name: sentinel
+      port: 26379
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "trusted-oss.fullname" . }}-valkey-master
+  labels:
+    {{- include "trusted-oss.labels" . | nindent 4 }}
+    app.kubernetes.io/component: valkey
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: valkey
+  ports:
+    - name: valkey
+      port: 6379
+      targetPort: 6379
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "trusted-oss.fullname" . }}-valkey
+  labels:
+    {{- include "trusted-oss.labels" . | nindent 4 }}
+    app.kubernetes.io/component: valkey
+spec:
+  serviceName: {{ include "trusted-oss.fullname" . }}-valkey-headless
+  replicas: {{ .Values.valkey.replicas }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: valkey
+  template:
+    metadata:
+      labels:
+        {{- include "trusted-oss.labels" . | nindent 8 }}
+        app.kubernetes.io/component: valkey
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      {{- include "trusted-oss.topologySpread" (list "valkey" .) | nindent 6 }}
+      containers:
+        - name: valkey
+          image: {{ .Values.valkey.image }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: BUS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "trusted-oss.secretName" . }}
+                  key: BUS_PASSWORD
+                  optional: true
+          command:
+            - sh
+            - -c
+            - |
+              umask 077
+              cat > /tmp/valkey.conf <<EOF
+              appendonly yes
+              dir /data
+              EOF
+              if [ -n "${BUS_PASSWORD:-}" ]; then
+                printf 'requirepass %s\nmasterauth %s\n' "$BUS_PASSWORD" "$BUS_PASSWORD" >> /tmp/valkey.conf
+              fi
+              if [ "$(hostname)" != "{{ include "trusted-oss.fullname" . }}-valkey-0" ]; then
+                printf 'replicaof {{ include "trusted-oss.fullname" . }}-valkey-0.{{ include "trusted-oss.fullname" . }}-valkey-headless 6379\n' >> /tmp/valkey.conf
+              fi
+              exec valkey-server /tmp/valkey.conf
+          ports:
+            - name: valkey
+              containerPort: 6379
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "REDISCLI_AUTH=\"${BUS_PASSWORD:-}\" valkey-cli ping"]
+            periodSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "REDISCLI_AUTH=\"${BUS_PASSWORD:-}\" valkey-cli ping"]
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.valkey.resources | nindent 12 }}
+          volumeMounts:
+            - name: valkey-data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+        - name: sentinel
+          image: {{ .Values.valkey.image }}
+          securityContext:
+            {{- toYaml .Values.containerSecurityContext | nindent 12 }}
+          env:
+            - name: BUS_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "trusted-oss.secretName" . }}
+                  key: BUS_PASSWORD
+                  optional: true
+          command:
+            - sh
+            - -c
+            - |
+              umask 077
+              cat > /tmp/sentinel.conf <<EOF
+              port 26379
+              dir /tmp
+              sentinel resolve-hostnames yes
+              sentinel announce-hostnames yes
+              sentinel monitor {{ .Values.valkey.sentinelMasterName }} {{ include "trusted-oss.fullname" . }}-valkey-0.{{ include "trusted-oss.fullname" . }}-valkey-headless 6379 2
+              sentinel down-after-milliseconds {{ .Values.valkey.sentinelMasterName }} 5000
+              sentinel failover-timeout {{ .Values.valkey.sentinelMasterName }} 30000
+              sentinel parallel-syncs {{ .Values.valkey.sentinelMasterName }} 1
+              EOF
+              if [ -n "${BUS_PASSWORD:-}" ]; then
+                printf 'sentinel auth-pass {{ .Values.valkey.sentinelMasterName }} %s\n' "$BUS_PASSWORD" >> /tmp/sentinel.conf
+              fi
+              exec valkey-sentinel /tmp/sentinel.conf
+          ports:
+            - name: sentinel
+              containerPort: 26379
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: valkey-data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        {{- if .Values.valkey.storageClassName }}
+        storageClassName: {{ .Values.valkey.storageClassName | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.valkey.storageSize }}
+{{- if .Values.valkey.pdb.enabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "trusted-oss.fullname" . }}-valkey
+  labels:
+    {{- include "trusted-oss.labels" . | nindent 4 }}
+    app.kubernetes.io/component: valkey
+spec:
+  minAvailable: {{ .Values.valkey.pdb.minAvailable }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: valkey
+{{- end }}
+{{- end }}

@@ -1,0 +1,38 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "trusted-oss.fullname" . }}-config
+  labels:
+    {{- include "trusted-oss.labels" . | nindent 4 }}
+data:
+  OSS_DATA_ROOT: "/data/trusted-oss"
+  TOPOLOGY_REGION: {{ .Values.global.topology.region | quote }}
+  CVSS_FAIL_THRESHOLD: {{ .Values.config.cvssFailThreshold | quote }}
+  AUTO_PROMOTE_CLEAN_ARTIFACTS: {{ .Values.config.autoPromoteCleanArtifacts | quote }}
+  PQC_SIGNING_ENABLED: {{ .Values.config.pqcSigningEnabled | quote }}
+  BOM_GENERATION_ENABLED: {{ .Values.config.bomGenerationEnabled | quote }}
+  OCI_BOM_DEEP_SCAN_ENABLED: {{ .Values.config.ociBomDeepScanEnabled | quote }}
+  CLAMAV_HOST: "{{ include "trusted-oss.fullname" . }}-clamav"
+  CLAMAV_PORT: {{ .Values.clamav.service.port | quote }}
+  CLAMAV_REQUIRED: {{ .Values.config.clamavRequired | quote }}
+  TRIVY_REQUIRED: {{ .Values.config.trivyRequired | quote }}
+  MAX_ARTIFACT_BYTES: {{ .Values.config.maxArtifactBytes | quote }}
+  GC_RETENTION_VERSIONS: {{ .Values.config.gcRetentionVersions | quote }}
+  GC_MAX_UNUSED_DAYS: {{ .Values.config.gcMaxUnusedDays | quote }}
+  GC_WARN_UNUSED_DAYS: {{ .Values.config.gcWarnUnusedDays | quote }}
+  SHUTDOWN_DRAIN_SECONDS: {{ .Values.config.shutdownDrainSeconds | quote }}
+  BUS_URL: {{ include "trusted-oss.busUrl" . | quote }}
+  BUS_SENTINEL_HOSTS: {{ include "trusted-oss.sentinelHosts" . | quote }}
+  BUS_SENTINEL_MASTER: {{ .Values.valkey.sentinelMasterName | quote }}
+  BUS_STREAM_MAXLEN: {{ .Values.config.busStreamMaxlen | quote }}
+  BUS_CLAIM_IDLE_MS: {{ .Values.config.busClaimIdleMs | quote }}
+  BUS_MAX_RETRIES: {{ .Values.config.busMaxRetries | quote }}
+  LEADER_LEASE_TTL_SECONDS: {{ .Values.config.leaderLeaseTtlSeconds | quote }}
+  SCANNER_SERVICE_URL: "http://{{ include "trusted-oss.fullname" . }}-scanner:{{ .Values.scanner.service.port }}"
+  SIGNER_SERVICE_URL: "http://{{ include "trusted-oss.fullname" . }}-signer:{{ .Values.signer.service.port }}"
+  STORAGE_BACKEND: {{ .Values.storage.backend | quote }}
+  S3_ENDPOINT_URL: {{ .Values.storage.s3.endpointUrl | quote }}
+  S3_BUCKET: {{ .Values.storage.s3.bucket | quote }}
+  S3_REGION: {{ .Values.storage.s3.region | quote }}
+  S3_PREFIX: {{ .Values.storage.s3.prefix | quote }}
+  S3_USE_PATH_STYLE: {{ .Values.storage.s3.usePathStyle | quote }}
