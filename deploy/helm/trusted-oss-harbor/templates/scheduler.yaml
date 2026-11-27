@@ -48,9 +48,18 @@ spec:
               resources:
                 {{- toYaml $.Values.scheduler.resources | nindent 16 }}
               volumeMounts:
+                - name: data
+                  mountPath: /data/trusted-oss
                 - name: tmp
                   mountPath: /tmp
           volumes:
+            - name: data
+              {{- if $.Values.storage.pvc.enabled }}
+              persistentVolumeClaim:
+                claimName: {{ include "trusted-oss.fullname" $ }}-data
+              {{- else }}
+              emptyDir: {}
+              {{- end }}
             - name: tmp
               emptyDir: {}
 {{- end }}
@@ -98,9 +107,18 @@ spec:
           resources:
             {{- toYaml .Values.scheduler.resources | nindent 12 }}
           volumeMounts:
+            - name: data
+              mountPath: /data/trusted-oss
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: data
+          {{- if .Values.storage.pvc.enabled }}
+          persistentVolumeClaim:
+            claimName: {{ include "trusted-oss.fullname" . }}-data
+          {{- else }}
+          emptyDir: {}
+          {{- end }}
         - name: tmp
           emptyDir: {}
 {{- end }}

@@ -42,9 +42,13 @@ spec:
                 - secretRef:
                     name: gatekeeper-secrets
               volumeMounts:
+                - name: data
+                  mountPath: /data/trusted-oss
                 - name: tmp
                   mountPath: /tmp
           volumes:
+            - name: data
+              emptyDir: {}
             - name: tmp
               emptyDir: {}
 ---
@@ -92,8 +96,12 @@ spec:
                 - secretRef:
                     name: gatekeeper-secrets
               volumeMounts:
+                - name: data
+                  mountPath: /data/trusted-oss
                 - name: tmp
                   mountPath: /tmp
           volumes:
+            - name: data
+              emptyDir: {}
             - name: tmp
               emptyDir: {}

@@ -34,16 +34,51 @@ spec:
           image: docker.io/clamav/clamav:1.4
           securityContext:
             allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
+          command:
+            - sh
+            - -c
+            - |
+              set -eu
+              cat > /tmp/clamd.conf <<'EOF'
+              DatabaseDirectory /var/lib/clamav
+              LogTime yes
+              LocalSocket /tmp/clamd.sock
+              TCPSocket 3310
+              TCPAddr 0.0.0.0
+              StreamMaxLength 260M
+              MaxFileSize 260M
+              MaxScanSize 512M
+              EOF
+              cat > /tmp/freshclam.conf <<'EOF'
+              DatabaseDirectory /var/lib/clamav
+              DatabaseMirror database.clamav.net
+              PidFile /tmp/freshclam.pid
+              ScriptedUpdates yes
+              Checks 1
+              NotifyClamd /tmp/clamd.conf
+              EOF
+              if [ ! -f /var/lib/clamav/main.cvd ] && [ ! -f /var/lib/clamav/main.cld ]; then
+                sed 's/^NotifyClamd/#NotifyClamd/' /tmp/freshclam.conf > /tmp/freshclam-init.conf
+                freshclam --foreground --stdout --config-file=/tmp/freshclam-init.conf
+                rm -f /tmp/freshclam-init.conf
+              fi
+              freshclam --daemon --foreground --stdout --checks=1 --config-file=/tmp/freshclam.conf &
+              exec clamd --foreground --config-file=/tmp/clamd.conf
           ports:
             - name: clamd
               containerPort: 3310
           volumeMounts:
             - name: clamav-db
               mountPath: /var/lib/clamav
+            - name: tmp
+              mountPath: /tmp
       volumes:
         - name: clamav-db
+          emptyDir: {}
+        - name: tmp
           emptyDir: {}
 ---
 apiVersion: v1
