@@ -151,7 +151,19 @@ Gatekeeper aborts promotion, deletes the quarantined file, logs a `BLOCKED` even
 
 ## 10. How do I use `oras` to query a software component, see which versions are quarantined (and why), and get known-safe versions to bump my local packages?
 
-Pair **`oras`** (for OCI-packaged containers, ORAS software bundles, and attached CycloneDX 1.6 SBOM/CBOM referrers) with Gatekeeper's unified catalog APIs (covering **PyPI, Maven, and OCI** together) to inspect component contents, list quarantined versions with their block reasons, and pull exact upgrade commands.
+The underlying OCI registry, content-addressable storage, and OCI 1.1 Referrers capability come from the open-source **CNCF Harbor** project. Gatekeeper sits in front of Harbor to unify **PyPI, Maven, and OCI** quarantine scanning, dual signing, and advisory reporting. Pair **`oras`** with Gatekeeper's catalog APIs—or run the interactive FAQ #10 demo scripts—to query components, inspect quarantined versions with their block reasons, and bump local packages to verified safe versions.
+
+### Quick Interactive Demo (Bash & PowerShell)
+
+Run the paginated walkthrough (mirrors the container ORAS demos, with `--open-dashboard` / `-OpenDashboard` to launch the browser UI automatically):
+
+```bash
+# Linux / macOS (Bash)
+./scripts/demo_software_component_oras.sh "pypi:requests" --oci-image "chainguard/jre:latest" --open-dashboard
+
+# Windows / Cross-Platform (PowerShell)
+.\scripts\demo_software_component_oras.ps1 "pypi:requests" -OciImage "chainguard/jre:latest" -OpenDashboard
+```
 
 ### Step 1 — Query a Component and Its Embedded Software Packages with `oras`
 
@@ -245,5 +257,20 @@ Once you have the `recommended_safe_version` (or `superseded_by`), apply the sug
 - **Java (`pom.xml` / `build.gradle`)**: update `<version>` to `<safe_version>`
 - **Containers (`Dockerfile` / Helm)**: pull the clean tag, resolve its digest with `oras resolve`, and pin `FROM <repo>@sha256:<digest>`
 
-You can also browse safe upgrade targets in the zero-JS **Security Advisory Center** (`http://oss.jsigroup.local:8080/catalog/advisories/dashboard`) or subscribe to the RSS 2.0 feed (`http://oss.jsigroup.local:8080/catalog/advisories.rss`).
+### Step 4 — Launch the Security Advisory Center UI in a Browser (Operator Triage)
+
+Any operator can inspect quarantined packages, severity badges (`CRITICAL`/`HIGH`), clickable **OSV.dev / NVD** links, and clean **`UPGRADE_TO`** versions in the zero-JS HTML **Security Advisory Center** (and subscribe via RSS 2.0 at `/catalog/advisories.rss`):
+
+```bash
+# Linux
+xdg-open "http://oss.jsigroup.local:8080/catalog/advisories/dashboard"
+
+# macOS
+open "http://oss.jsigroup.local:8080/catalog/advisories/dashboard"
+
+# Windows PowerShell
+Start-Process "http://oss.jsigroup.local:8080/catalog/advisories/dashboard"
+```
+
+When full **CNCF Harbor** is deployed, operators can also open the Harbor Web Portal (`https://<harbor-host>/harbor/projects`) to browse OCI/Helm/ORAS repositories, Trivy scan summaries, and attached SBOM/CBOM accessories directly.
 
