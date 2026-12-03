@@ -592,6 +592,30 @@ The action fails closed (exits non-zero) if any signature, SBOM/CBOM referrer, m
 > [!TIP]
 > **Acquiring Uncached Containers (`HTTP 451` 15s Timer + Paginated ORAS Demos):** Read [`docs/reports/container-artifact-acquisition-and-oras-verification.md`](reports/container-artifact-acquisition-and-oras-verification.md) and run [`scripts/demo_container_acquisition_oras.ps1`](../scripts/demo_container_acquisition_oras.ps1) (PowerShell) or [`scripts/demo_container_acquisition_oras.sh`](../scripts/demo_container_acquisition_oras.sh) (Bash). Both scripts paginate across 8 interactive team-use-case pages (**Platform Ops/SRE**, **Developers**, **Orchestrators/Pipeline Owners**, and **Governance/GRC**) and support `-Detailed`/`--detailed`, `-ShowHeaders`/`--show-headers`, `-NoClear`/`--no-clear`, `-NoPause`/`--no-pause`, and ANSI-colored transcript logging.
 
+### 4.7 Configuring Homebrew on macOS (`HOMEBREW_API_DOMAIN` & `HOMEBREW_BOTTLE_DOMAIN` — [ADR-0014](adr/0014-homebrew-macos-pull-through-cache-and-bottle-attestation.md))
+
+macOS workstations can route all Homebrew v4+ JSON API metadata and prebuilt OCI bottle downloads through Gatekeeper's quarantine, ClamAV/OSV scanning, CycloneDX 1.6 SBOM/CBOM attestation, and dual GPG + ML-DSA-65 signing pipeline:
+
+```zsh
+# Source the provided macOS template (add to ~/.zshrc for persistence)
+source ./client-templates/homebrew-trusted-oss.zsh
+
+# Or configure directly:
+export HOMEBREW_API_DOMAIN="http://oss.jsigroup.local:8080/homebrew/api"
+export HOMEBREW_BOTTLE_DOMAIN="http://oss.jsigroup.local:8080/homebrew/bottles"
+export HOMEBREW_NO_INSTALL_FROM_API=0
+export HOMEBREW_NO_AUTO_UPDATE=1
+
+# Install bottles through Trusted OSS Harbor (MISS scans & dual-signs; repeat pulls HIT LAN cache)
+brew install jq oras openssl@3
+
+# Verify cached Homebrew posture & signed SBOM/CBOM via canonical pkg:brew/ PURL
+brew_trusted_verify openssl@3
+curl -fsSL "http://oss.jsigroup.local:8080/bom/lookup?purl=pkg:brew/openssl@3&bom_type=sbom&include_signatures=true" | jq '{purl, artifact_sha256}'
+```
+
+For WAN access behind pfSense HAProxy mTLS, set `TRUSTED_OSS_URL="https://oss.yourdomain.com"` and configure `export HOMEBREW_CURLRC="$HOME/.brew-curlrc"` pointing to your client certificate and key.
+
 ---
 
 ## 5. Troubleshooting HTTP 451 & Debugging Component Lifecycle
@@ -993,6 +1017,9 @@ Wire the reusable gate workflow [`client-templates/github-actions-verify-compone
 - **Query component contents & BOMs with `oras`:** Run `oras resolve` and `oras discover --artifact-type application/vnd.cyclonedx+json --format tree` on OCI containers or ORAS bundles, then pull the attached SBOM with `oras blob fetch` to inspect embedded software packages. For native PyPI and Maven packages, query `GET /bom/lookup?purl=pkg:pypi/...` or `pkg:maven/...` for the same signed CycloneDX 1.6 SBOM/CBOM.
 - **Inspect quarantined versions & reasons:** Query `GET /catalog/advisories` (filterable by `?ecosystem=` and `?component=`) to list `QUARANTINED` and `VULNERABLE` versions with their `cve_ids`, `max_cvss`, `severity`, `superseded_by` safe version, and `remediation_guidance`. Query `GET /audit/activity?limit=25` for real-time `BLOCKED` pull-through reasons (ClamAV malware match, archive guard violation, or `CVSS >= 7.0`).
 - **Bump local packages & open the Operator UI:** Query `GET /catalog/vulnerabilities?ecosystem=<eco>&components=<name>` or run `python3 scripts/catalog_frontend.py --ecosystem <eco> --components <name> --advisories` (add `--remediate --wait` to fetch, scan, and tag the newest clean upstream release if none is cached yet), then apply the `superseded_by` / `serving_latest_version` bump locally. Open the **Security Advisory Center UI** in a browser with `xdg-open` (Linux), `open` (macOS), or `Start-Process` (Windows PowerShell) targeting `http://oss.jsigroup.local:8080/catalog/advisories/dashboard`. See [Question 10 in `docs/FAQ.md`](FAQ.md#10-how-do-i-use-oras-to-query-a-software-component-see-which-versions-are-quarantined-and-why-and-get-known-safe-versions-to-bump-my-local-packages) for copy-pasteable commands.
+
+### Q11: How do macOS developers configure Homebrew to cache and scan bottles through `trusted-oss-harbor`?
+Source [`client-templates/homebrew-trusted-oss.zsh`](../client-templates/homebrew-trusted-oss.zsh) (setting `HOMEBREW_API_DOMAIN=http://oss.jsigroup.local:8080/homebrew/api` and `HOMEBREW_BOTTLE_DOMAIN=http://oss.jsigroup.local:8080/homebrew/bottles`). Gatekeeper caches JSON API metadata with TTL refresh, quarantines and scans every bottle miss (ClamAV + OSV/Trivy `CVSS < 7.0`, fail-closed `HTTP 451`), attaches signed CycloneDX 1.6 SBOM/CBOM (`pkg:brew/<formula>`), and serves repeat LAN pulls immediately. See [Section 4.7](#47-configuring-homebrew-on-macos-homebrew_api_domain--homebrew_bottle_domain--adr-0014) and [ADR-0014](adr/0014-homebrew-macos-pull-through-cache-and-bottle-attestation.md).
 
 
 

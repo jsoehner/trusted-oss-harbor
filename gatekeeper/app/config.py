@@ -28,6 +28,15 @@ class Settings(BaseSettings):
     upstream_chainguard_url: str = Field(
         default="https://cgr.dev", alias="UPSTREAM_CHAINGUARD_URL"
     )
+    upstream_homebrew_api_url: str = Field(
+        default="https://formulae.brew.sh/api", alias="UPSTREAM_HOMEBREW_API_URL"
+    )
+    upstream_homebrew_bottle_url: str = Field(
+        default="https://ghcr.io/v2/homebrew/core", alias="UPSTREAM_HOMEBREW_BOTTLE_URL"
+    )
+    homebrew_api_cache_ttl_seconds: int = Field(
+        default=3600, alias="HOMEBREW_API_CACHE_TTL_SECONDS"
+    )
     seed_catalog_path: Path = Field(
         default=Path(__file__).resolve().parents[2]
         / "config"
@@ -137,6 +146,18 @@ class Settings(BaseSettings):
     @property
     def trusted_pypi_dir(self) -> Path:
         return self.oss_data_root / "packages" / "trusted-pypi"
+
+    @property
+    def trusted_homebrew_dir(self) -> Path:
+        return self.oss_data_root / "packages" / "trusted-homebrew"
+
+    @property
+    def trusted_homebrew_api_dir(self) -> Path:
+        return self.trusted_homebrew_dir / "api"
+
+    @property
+    def trusted_homebrew_bottles_dir(self) -> Path:
+        return self.trusted_homebrew_dir / "bottles"
 
     @property
     def harbor_oci_cache_dir(self) -> Path:

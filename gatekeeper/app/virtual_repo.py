@@ -19,6 +19,9 @@ OCI_REGISTRY_ALIASES: dict[str, str] = {
 
 WHEEL_NAME_RE = re.compile(r"^([A-Za-z0-9._-]+?)-([0-9][A-Za-z0-9._!+-]*?)-(?:py|cp|pp|ip|jy)")
 SDIST_NAME_RE = re.compile(r"^([A-Za-z0-9._-]+?)-([0-9][A-Za-z0-9._!+-]*?)\.(?:tar\.gz|tgz|zip)$")
+BREW_BOTTLE_NAME_RE = re.compile(
+    r"^([A-Za-z0-9@._+-]+?)-([0-9][A-Za-z0-9._+-]*?)\.[a-z0-9_]+\.bottle(?:\.\d+)?\.tar\.gz$"
+)
 
 
 class _Pep503LinkParser(HTMLParser):
@@ -84,6 +87,28 @@ def extract_package_coordinates(ecosystem: str, artifact_rel_path: str) -> tuple
             return m.group(1), m.group(2)
         if len(parts) >= 2:
             return parts[0], ""
+    elif ecosystem == "homebrew" and parts:
+        # Formats supported:
+        #   v2/homebrew/core/<formula>/blobs/sha256:<hex>
+        #   <formula>/blobs/sha256:<hex>
+        #   <formula>/manifests/<version>
+        #   <formula>-<version>.<macos_tag>.bottle.tar.gz
+        clean_parts = list(parts)
+        if len(clean_parts) >= 4 and clean_parts[0] == "v2" and clean_parts[1] == "homebrew":
+            clean_parts = clean_parts[3:]
+        if len(clean_parts) >= 3 and clean_parts[-2] in ("blobs", "manifests"):
+            formula = "/".join(clean_parts[:-2])
+            ref = clean_parts[-1]
+            if ref.startswith("sha256:"):
+                return formula, ref[:19]
+            return formula, ref
+        filename = clean_parts[-1]
+        m = BREW_BOTTLE_NAME_RE.match(filename)
+        if m:
+            return m.group(1), m.group(2)
+        if len(clean_parts) >= 2:
+            return clean_parts[0], clean_parts[-1]
+        return filename, ""
     return "", ""
 
 

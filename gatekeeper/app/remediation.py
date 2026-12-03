@@ -314,7 +314,7 @@ def gc_old_component_versions(
     use_keep_policy = eff_keep is not None and eff_keep > 0
     keep = max(1, eff_keep) if use_keep_policy else 0
 
-    active_ecosystems = ecosystems or {"maven", "pypi"}
+    active_ecosystems = ecosystems or {"maven", "pypi", "homebrew"}
     c_filters = [c.lower() for c in (comp_filters or []) if c]
     latest_tags = load_latest_tags(settings)
     access_map = load_component_access_map(settings)
@@ -324,7 +324,11 @@ def gc_old_component_versions(
     files_removed_total = 0
     bytes_reclaimed_total = 0
 
-    for eco, root_dir in (("maven", settings.trusted_maven_dir), ("pypi", settings.trusted_pypi_dir)):
+    for eco, root_dir in (
+        ("maven", settings.trusted_maven_dir),
+        ("pypi", settings.trusted_pypi_dir),
+        ("homebrew", settings.trusted_homebrew_bottles_dir),
+    ):
         if eco not in active_ecosystems or not root_dir.is_dir():
             continue
 
@@ -465,6 +469,7 @@ def build_cache_retention_report(settings: Settings) -> dict[str, Any]:
     cache_bytes = (
         _dir_size_bytes(settings.trusted_maven_dir)
         + _dir_size_bytes(settings.trusted_pypi_dir)
+        + _dir_size_bytes(settings.trusted_homebrew_dir)
         + _dir_size_bytes(settings.oss_data_root / "harbor" / "registry")
         + _dir_size_bytes(settings.quarantine_dir)
     )
@@ -500,7 +505,11 @@ def build_cache_retention_report(settings: Settings) -> dict[str, Any]:
 
     expiring_soon: list[dict[str, Any]] = []
     expired: list[dict[str, Any]] = []
-    for eco, root_dir in (("maven", settings.trusted_maven_dir), ("pypi", settings.trusted_pypi_dir)):
+    for eco, root_dir in (
+        ("maven", settings.trusted_maven_dir),
+        ("pypi", settings.trusted_pypi_dir),
+        ("homebrew", settings.trusted_homebrew_bottles_dir),
+    ):
         if not root_dir.is_dir():
             continue
         grouped: dict[tuple[str, str], list[Path]] = {}

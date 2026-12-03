@@ -274,3 +274,31 @@ Start-Process "http://oss.jsigroup.local:8080/catalog/advisories/dashboard"
 
 When full **CNCF Harbor** is deployed, operators can also open the Harbor Web Portal (`https://<harbor-host>/harbor/projects`) to browse OCI/Helm/ORAS repositories, Trivy scan summaries, and attached SBOM/CBOM accessories directly.
 
+---
+
+## 11. How do I configure Homebrew on macOS to pull, cache, scan, and dual-sign packages through `trusted-oss-harbor`?
+
+Modern Homebrew (v4+) downloads formula metadata from a JSON API and prebuilt binary bottles as OCI blobs from `ghcr.io/v2/homebrew/core`. Gatekeeper caches both under `/homebrew/api/` and `/homebrew/bottles/` (see [ADR-0014](adr/0014-homebrew-macos-pull-through-cache-and-bottle-attestation.md)):
+
+1. **Configure your macOS shell** by sourcing [`client-templates/homebrew-trusted-oss.zsh`](../client-templates/homebrew-trusted-oss.zsh) (or adding these exports to `~/.zshrc`):
+   ```zsh
+   export HOMEBREW_API_DOMAIN="http://oss.jsigroup.local:8080/homebrew/api"
+   export HOMEBREW_BOTTLE_DOMAIN="http://oss.jsigroup.local:8080/homebrew/bottles"
+   export HOMEBREW_NO_INSTALL_FROM_API=0
+   export HOMEBREW_NO_AUTO_UPDATE=1
+   ```
+   *(Over WAN behind pfSense HAProxy mTLS, switch the URL to `https://oss.yourdomain.com` and set `export HOMEBREW_CURLRC="$HOME/.brew-curlrc"` with your `cert` and `key` paths.)*
+2. **Install packages normally**:
+   ```zsh
+   brew install jq oras openssl@3
+   ```
+   On the first pull (`X-Cache-Status: MISS`), Gatekeeper streams the bottle into `packages/quarantine/homebrew/`, scans it with **ClamAV + Zip-Slip/archive guard + OSV/Trivy (`CVSS < 7.0`)**, generates **CycloneDX 1.6 SBOM/CBOM**, dual-signs with **RSA-3072 GPG (`.asc`) + NIST FIPS 204 ML-DSA-65 (`.mldsa65`)**, and promotes it to `packages/trusted-homebrew/bottles/`. Infected or `CVSS >= 7.0` bottles fail closed with `HTTP 451`. Every subsequent Mac on the LAN gets an instant `X-Cache-Status: HIT`.
+3. **Verify posture, BOMs, and signatures**:
+   ```zsh
+   # Check cached clean vs. quarantined Homebrew bottles
+   curl -fsSL "http://oss.jsigroup.local:8080/catalog/vulnerabilities?ecosystem=homebrew&components=openssl@3" | jq '.summary, .components'
+
+   # Fetch signed CycloneDX 1.6 SBOM/CBOM by canonical Homebrew PURL
+   curl -fsSL "http://oss.jsigroup.local:8080/bom/lookup?purl=pkg:brew/openssl@3&bom_type=sbom&include_signatures=true" | jq '{purl, artifact_sha256, has_gpg: (.signature_gpg|length>0), has_pqc: (.signature_mldsa65|length>0)}'
+   ```
+

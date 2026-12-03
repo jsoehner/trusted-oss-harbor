@@ -10,6 +10,7 @@ import re
 import secrets
 import shutil
 import sys
+import time
 from typing import Annotated, Any
 from urllib.parse import urlparse
 import uuid
@@ -162,6 +163,9 @@ def initialize_storage_and_keys(settings: Settings) -> Path:
         settings.quarantine_dir,
         settings.trusted_maven_dir,
         settings.trusted_pypi_dir,
+        settings.trusted_homebrew_dir,
+        settings.trusted_homebrew_api_dir,
+        settings.trusted_homebrew_bottles_dir,
         settings.harbor_oci_cache_dir,
         settings.public_keys_dir,
         settings.mldsa_keys_dir,
@@ -1714,13 +1718,13 @@ def _load_latest_provenance_map(provenance_log_path: Path) -> dict[str, dict[str
 
 
 def _parse_ecosystem_filter(ecosystem: str | None) -> set[str] | None:
-    """Parse a comma-separated ecosystem parameter ('oci,maven,pypi' or 'all')."""
+    """Parse a comma-separated ecosystem parameter ('oci,maven,pypi,homebrew' or 'all')."""
     if not ecosystem:
         return None
     tokens = [t.strip().lower() for t in ecosystem.split(",") if t.strip()]
     if not tokens or "all" in tokens:
         return None
-    invalid = [t for t in tokens if t not in {"oci", "maven", "pypi"}]
+    invalid = [t for t in tokens if t not in {"oci", "maven", "pypi", "homebrew"}]
     if invalid:
         raise HTTPException(
             status_code=400,
@@ -1976,8 +1980,12 @@ async def get_catalog_vulnerabilities(
                     }
                 )
 
-    # 2. Trusted Maven & PyPI caches
-    for eco, root_dir in (("maven", settings.trusted_maven_dir), ("pypi", settings.trusted_pypi_dir)):
+    # 2. Trusted Maven, PyPI & Homebrew caches
+    for eco, root_dir in (
+        ("maven", settings.trusted_maven_dir),
+        ("pypi", settings.trusted_pypi_dir),
+        ("homebrew", settings.trusted_homebrew_bottles_dir),
+    ):
         if not root_dir.is_dir():
             continue
         for path in sorted(root_dir.rglob("*")):
@@ -2720,6 +2728,8 @@ async def ingest_artifact(
         target_root = settings.trusted_maven_dir
     elif ecosystem == "pypi":
         target_root = settings.trusted_pypi_dir
+    elif ecosystem == "homebrew":
+        target_root = settings.trusted_homebrew_bottles_dir
     else:
         raise HTTPException(status_code=400, detail=f"Unsupported ecosystem: {ecosystem}")
 
@@ -3177,6 +3187,8 @@ async def backfill_cached_boms(
         targets.append(("pypi", "", settings.trusted_pypi_dir))
     if ecosystems is None or "maven" in ecosystems:
         targets.append(("maven", "", settings.trusted_maven_dir))
+    if ecosystems is None or "homebrew" in ecosystems:
+        targets.append(("homebrew", "", settings.trusted_homebrew_bottles_dir))
     if ecosystems is None or "oci" in ecosystems:
         seen_oci_roots: set[Path] = set()
         oci_registry_root = settings.oss_data_root / "harbor" / "registry"
@@ -3309,6 +3321,7 @@ async def lookup_bom_by_purl(
         harbor_oci_cache_dir=settings.harbor_oci_cache_dir,
         purl=purl,
         bom_type=btype,
+        trusted_homebrew_bottles_dir=settings.trusted_homebrew_bottles_dir,
     )
     if not resolved:
         raise HTTPException(status_code=404, detail=f"No signed {btype.upper()} cached for {purl}")
@@ -3353,6 +3366,7 @@ async def batch_lookup_boms(
             harbor_oci_cache_dir=settings.harbor_oci_cache_dir,
             purl=clean_purl,
             bom_type=btype,
+            trusted_homebrew_bottles_dir=settings.trusted_homebrew_bottles_dir,
         )
         if resolved:
             base_file, bom_file = resolved
@@ -3552,3 +3566,243 @@ async def get_oci_referrer_blob(
                     },
                 )
     raise HTTPException(status_code=404, detail=f"OCI blob not found: {digest}")
+
+
+# ------------------------------------------------------------------------------
+# Homebrew on macOS — JSON API Proxy Cache & OCI Bottle Pull-Through Gate
+# ------------------------------------------------------------------------------
+_HOMEBREW_SIDECAR_SUFFIXES = (
+    ".sbom.cdx.json.asc",
+    ".sbom.cdx.json.mldsa65",
+    ".cbom.cdx.json.asc",
+    ".cbom.cdx.json.mldsa65",
+    ".sbom.cdx.json",
+    ".cbom.cdx.json",
+    ".mldsa65",
+    ".sha256",
+    ".sha384",
+    ".sha512",
+    ".asc",
+)
+
+
+def _split_homebrew_sidecar(rel_path: str) -> tuple[str, str]:
+    """Split a Homebrew bottle request path into (base_rel_path, sidecar_suffix)."""
+    for suffix in _HOMEBREW_SIDECAR_SUFFIXES:
+        if rel_path.endswith(suffix):
+            return rel_path[: -len(suffix)], suffix
+    return rel_path, ""
+
+
+def _build_homebrew_upstream_bottle_url(base_url: str, bottle_rel_path: str) -> tuple[str, str]:
+    """Build (upstream_url, oci_repo_scope) for a Homebrew bottle path.
+
+    Supports both HOMEBREW_BOTTLE_DOMAIN paths ('jq/blobs/sha256:...') and
+    HOMEBREW_ARTIFACT_DOMAIN paths ('v2/homebrew/core/jq/blobs/sha256:...').
+    """
+    cleaned = bottle_rel_path.lstrip("/")
+    trimmed_base = base_url.rstrip("/")
+    if cleaned.startswith("v2/homebrew/core/"):
+        sub = cleaned[len("v2/homebrew/core/") :]
+    elif cleaned.startswith("v2/"):
+        # e.g., v2/homebrew/cask/<pkg>/blobs/...
+        parsed_origin = trimmed_base.split("/v2/", 1)[0]
+        parts = cleaned.split("/")
+        repo_scope = "/".join(parts[1:-2]) if len(parts) >= 4 else "homebrew/core"
+        return f"{parsed_origin}/{cleaned}", repo_scope
+    else:
+        sub = cleaned
+    formula = sub.split("/", 1)[0] if "/" in sub else sub
+    return f"{trimmed_base}/{sub}", f"homebrew/core/{formula}"
+
+
+async def fetch_upstream_homebrew_api(upstream_url: str, dest_file: Path, max_bytes: int) -> bool:
+    """Download a Homebrew JSON API metadata document atomically with size cap."""
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp_file = dest_file.with_name(f".{dest_file.name}.tmp.{uuid.uuid4().hex[:8]}")
+    ok = await _stream_download_to_file(upstream_url, tmp_file, max_bytes=max_bytes)
+    if not ok:
+        tmp_file.unlink(missing_ok=True)
+        return False
+    os.replace(tmp_file, dest_file)
+    return True
+
+
+async def fetch_upstream_homebrew_bottle(
+    upstream_base_url: str,
+    bottle_rel_path: str,
+    dest_file: Path,
+    max_bytes: int,
+) -> bool:
+    """Stream a Homebrew bottle blob/manifest from GHCR (with RFC 6750 Bearer auth)."""
+    url, repo_scope = _build_homebrew_upstream_bottle_url(upstream_base_url, bottle_rel_path)
+    headers = {
+        "Accept": (
+            "application/vnd.oci.image.index.v1+json, "
+            "application/vnd.oci.image.manifest.v1+json, "
+            "application/octet-stream, */*"
+        )
+    }
+    dest_file.parent.mkdir(parents=True, exist_ok=True)
+    async with httpx.AsyncClient(follow_redirects=True, timeout=120.0) as client:
+        for attempt in range(2):
+            async with client.stream("GET", url, headers=headers) as resp:
+                if resp.status_code == 401 and attempt == 0:
+                    www_auth = resp.headers.get("www-authenticate", "")
+                    origin = upstream_base_url.split("/v2/", 1)[0]
+                    token = await _acquire_oci_bearer_token(client, origin, repo_scope, www_auth)
+                    if token:
+                        headers["Authorization"] = f"Bearer {token}"
+                        continue
+                    return False
+                if resp.status_code != 200:
+                    return False
+                written = 0
+                try:
+                    with dest_file.open("wb") as fh:
+                        async for chunk in resp.aiter_bytes(chunk_size=65536):
+                            written += len(chunk)
+                            if written > max_bytes:
+                                raise HTTPException(
+                                    status_code=413,
+                                    detail=f"Upstream Homebrew bottle exceeds maximum allowed size ({max_bytes} bytes)",
+                                )
+                            fh.write(chunk)
+                except Exception:
+                    dest_file.unlink(missing_ok=True)
+                    raise
+                return True
+    return False
+
+
+@app.api_route("/homebrew/api/{api_path:path}", methods=["GET", "HEAD"])
+async def serve_homebrew_api(
+    api_path: str,
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> FileResponse:
+    """TTL-cached pull-through proxy for Homebrew JSON API (HOMEBREW_API_DOMAIN)."""
+    try:
+        cache_file = resolve_safe_relative_path(settings.trusted_homebrew_api_dir, api_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    ttl = max(0, settings.homebrew_api_cache_ttl_seconds)
+    now = time.time()
+    if cache_file.is_file() and (ttl == 0 or (now - cache_file.stat().st_mtime) < ttl):
+        return FileResponse(
+            cache_file,
+            media_type="application/json" if cache_file.name.endswith(".json") else "application/octet-stream",
+            headers={"X-Cache-Status": "HIT"},
+        )
+
+    lock = _get_artifact_lock(request.app, f"homebrew-api:{api_path}")
+    async with lock:
+        if cache_file.is_file() and (ttl == 0 or (time.time() - cache_file.stat().st_mtime) < ttl):
+            return FileResponse(
+                cache_file,
+                media_type="application/json" if cache_file.name.endswith(".json") else "application/octet-stream",
+                headers={"X-Cache-Status": "HIT"},
+            )
+        upstream_url = f"{settings.upstream_homebrew_api_url.rstrip('/')}/{api_path.lstrip('/')}"
+        fetched = False
+        try:
+            fetched = await fetch_upstream_homebrew_api(
+                upstream_url, cache_file, max_bytes=settings.max_artifact_bytes
+            )
+        except HTTPException:
+            raise
+        except Exception as exc:
+            logger.warning("[HOMEBREW] Upstream API fetch error for %s: %s", api_path, exc)
+
+        if fetched and cache_file.is_file():
+            return FileResponse(
+                cache_file,
+                media_type="application/json" if cache_file.name.endswith(".json") else "application/octet-stream",
+                headers={"X-Cache-Status": "MISS"},
+            )
+        if cache_file.is_file():
+            return FileResponse(
+                cache_file,
+                media_type="application/json" if cache_file.name.endswith(".json") else "application/octet-stream",
+                headers={"X-Cache-Status": "STALE"},
+            )
+        raise HTTPException(status_code=404, detail=f"Homebrew API document not found: {api_path}")
+
+
+@app.api_route("/homebrew/bottles/{bottle_path:path}", methods=["GET", "HEAD"])
+async def serve_homebrew_bottle(
+    bottle_path: str,
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    x_simulated_cvss: Annotated[float, Header()] = 0.0,
+) -> FileResponse:
+    """Quarantine-scan-sign pull-through cache for Homebrew bottles (HOMEBREW_BOTTLE_DOMAIN)."""
+    base_rel_path, sidecar_suffix = _split_homebrew_sidecar(bottle_path.lstrip("/"))
+    try:
+        base_file = resolve_safe_relative_path(settings.trusted_homebrew_bottles_dir, base_rel_path)
+        requested_file = resolve_safe_relative_path(settings.trusted_homebrew_bottles_dir, bottle_path)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if requested_file.is_file():
+        if not sidecar_suffix:
+            _record_artifact_requested(settings, "homebrew", base_rel_path, "HIT")
+        media = "application/vnd.cyclonedx+json" if sidecar_suffix.endswith(".cdx.json") else "application/octet-stream"
+        return FileResponse(
+            requested_file,
+            media_type=media,
+            headers={
+                "X-Cache-Status": "HIT",
+                "Docker-Distribution-API-Version": "registry/2.0",
+            },
+        )
+
+    if sidecar_suffix:
+        raise HTTPException(status_code=404, detail=f"Homebrew sidecar not found: {bottle_path}")
+
+    if not settings.auto_promote_clean_artifacts:
+        raise HTTPException(status_code=404, detail=f"Cached Homebrew bottle not found: {bottle_path}")
+
+    lock = _get_artifact_lock(request.app, f"homebrew-bottle:{base_rel_path}")
+    async with lock:
+        if base_file.is_file():
+            _record_artifact_requested(settings, "homebrew", base_rel_path, "HIT")
+            return FileResponse(
+                base_file,
+                media_type="application/octet-stream",
+                headers={
+                    "X-Cache-Status": "HIT",
+                    "Docker-Distribution-API-Version": "registry/2.0",
+                },
+            )
+
+        staged_file = resolve_safe_relative_path(
+            settings.quarantine_dir, f"homebrew/{base_rel_path}"
+        )
+        ok = await fetch_upstream_homebrew_bottle(
+            upstream_base_url=settings.upstream_homebrew_bottle_url,
+            bottle_rel_path=base_rel_path,
+            dest_file=staged_file,
+            max_bytes=settings.max_artifact_bytes,
+        )
+        if not ok or not staged_file.is_file():
+            raise HTTPException(status_code=404, detail=f"Upstream Homebrew bottle not found: {bottle_path}")
+
+        await quarantine_scan_sign_and_promote(
+            staged_file=staged_file,
+            dest_file=base_file,
+            ecosystem="homebrew",
+            artifact_rel_path=base_rel_path,
+            settings=settings,
+            simulated_cvss=x_simulated_cvss if settings.allow_simulated_cvss else 0.0,
+        )
+        _record_artifact_requested(settings, "homebrew", base_rel_path, "MISS")
+        return FileResponse(
+            base_file,
+            media_type="application/octet-stream",
+            headers={
+                "X-Cache-Status": "MISS",
+                "Docker-Distribution-API-Version": "registry/2.0",
+            },
+        )

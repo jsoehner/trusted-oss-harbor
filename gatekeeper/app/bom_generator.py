@@ -310,6 +310,8 @@ def build_canonical_purl(
             group_id, artifact_id = pkg_name.split(":", 1)
             return f"pkg:maven/{group_id}/{artifact_id}{ver_suffix}"
         return f"pkg:maven/{pkg_name}{ver_suffix}"
+    if eco in ("homebrew", "brew"):
+        return f"pkg:brew/{pkg_name or artifact_rel_path}{ver_suffix}"
     if eco == "apk":
         return f"pkg:apk/wolfi/{pkg_name}{ver_suffix}"
     if eco == "deb":
@@ -921,7 +923,7 @@ def generate_artifact_boms(
         hashes.append({"alg": "SHA-512", "content": digests.sha512})
 
     base_component = {
-        "type": "library" if ecosystem in ("pypi", "maven") else "container",
+        "type": "library" if ecosystem in ("pypi", "maven", "homebrew") else "container",
         "bom-ref": purl,
         "name": pkg_name or staged_file.name,
         "version": pkg_version or "unknown",
@@ -1104,6 +1106,7 @@ def resolve_purl_to_bom_file(
     harbor_oci_cache_dir: Path,
     purl: str,
     bom_type: str = "cbom",
+    trusted_homebrew_bottles_dir: Path | None = None,
 ) -> tuple[Path, Path] | None:
     """Resolve a canonical PURL to (base_artifact_path, bom_file_path) in trusted storage.
 
@@ -1187,6 +1190,37 @@ def resolve_purl_to_bom_file(
             if other_matches:
                 return other_matches[0]
         return None
+
+    if eco in ("brew", "homebrew") and trusted_homebrew_bottles_dir is not None:
+        formula_sub = f"{namespace}/{name}" if namespace else name
+        search_roots: list[Path] = []
+        for candidate_rel in (formula_sub, f"v2/homebrew/core/{formula_sub}"):
+            try:
+                cdir = resolve_safe_relative_path(trusted_homebrew_bottles_dir, candidate_rel)
+            except ValueError:
+                continue
+            if cdir.is_dir():
+                search_roots.append(cdir)
+        if not search_roots and trusted_homebrew_bottles_dir.is_dir():
+            search_roots.append(trusted_homebrew_bottles_dir)
+        candidates_brew: list[tuple[Path, Path]] = []
+        for sroot in search_roots:
+            for bom_file in sorted(sroot.rglob(f"*{suffix}"), key=lambda p: p.as_posix()):
+                if bom_file.is_symlink() or not bom_file.is_file():
+                    continue
+                base_name = bom_file.name[: -len(suffix)]
+                base_file = bom_file.with_name(base_name)
+                if base_file.is_symlink() or not base_file.is_file():
+                    continue
+                rel_str = base_file.relative_to(trusted_homebrew_bottles_dir).as_posix()
+                if formula_sub not in rel_str:
+                    continue
+                if version:
+                    if version in base_name or base_name.startswith(version):
+                        return base_file, bom_file
+                else:
+                    candidates_brew.append((base_file, bom_file))
+        return candidates_brew[-1] if candidates_brew else None
 
     if eco in ("oci", "docker"):
         # Search harbor_oci_cache_dir for matching repo/manifests/<ref>

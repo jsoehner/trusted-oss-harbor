@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 
-SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9._+-]+$")
+SAFE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9@._+-]+$")
 OCI_DIGEST_SEGMENT_RE = re.compile(
     r"^sha(?:256|384|512):[0-9a-f]{64,128}(?:\.[A-Za-z0-9._+-]+)*$"
 )

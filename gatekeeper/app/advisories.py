@@ -83,6 +83,8 @@ def build_remediation_guidance(
             return f"Update dependency {component} from {version} to clean cached version {superseded_by} in pom.xml / build.gradle"
         if eco == "oci":
             return f"Rebuild base image using updated clean tag {component}:{superseded_by}"
+        if eco == "homebrew":
+            return f"Upgrade to clean cached Homebrew formula: brew upgrade '{component}' (clean version: {superseded_by})"
         return f"Upgrade {component} from {version} to {superseded_by}"
     return (
         f"Component {component}@{version} is quarantined with no clean cached replacement yet. "
