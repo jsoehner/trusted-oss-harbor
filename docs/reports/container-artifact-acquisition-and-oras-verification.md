@@ -457,19 +457,23 @@ For Windows operators (PowerShell 5.1 and PowerShell 7+), the repository include
 - **Single `<repo>:<tag>` Parameter (`-Image`)**: Accepts `repo:tag` (e.g., `chainguard/jre:latest`), `repo@sha256:...`, or `repo` (defaults to `:latest`) as a positional or named argument.
 - **Registry-Host Normalization & Auto-Derived `<repo>-cache` Namespace**: Strips known upstream registry hosts and maps them to Gatekeeper virtual aliases when `-Namespace` is omitted (`ghcr.io` $\rightarrow$ `ghcr-cache`, `cgr.dev` $\rightarrow$ `chainguard-cache`, `docker.io` / `registry-1.docker.io` / `index.docker.io` $\rightarrow$ `docker-cache` with automatic `library/` prefixing for single-segment official repos, and `quay.io` $\rightarrow$ `quay-cache`), falling back to `<repo>-cache` (e.g., `chainguard/jre:latest` $\rightarrow$ `chainguard-cache`) or an explicit `-Namespace` override.
 - **No-Parameter Usage Banner**: Running with no arguments echoes usage syntax and copy-pasteable examples to the console without making network calls.
+- **Paginated Presentation & Operations Team Banners (`-NoClear`, `-NoPause`)**: Both [`scripts/demo_container_acquisition_oras.ps1`](../../scripts/demo_container_acquisition_oras.ps1) and its Bash counterpart [`scripts/demo_container_acquisition_oras.sh`](../../scripts/demo_container_acquisition_oras.sh) paginate into 8 talk-track pages with interactive pauses (`Enter` to advance, `c` for continuous mode, `q` to quit; auto-disabled when stdin is redirected). Each page opens with a wrapped team banner (`ROLE & MISSION`, `THE BACKSTORY`, `SECURITY FOCUS`, and `ORAS WORKFLOW`) mapping ORAS and Gatekeeper capabilities to **Platform Ops / SRE** (Stage 0), **Developers** (Stages 1 & 2A), **Orchestrators & Pipeline Owners** (Stages 2B & 3), **Governance / AppSec** (Stages 2C & 4), and **Cross-Team Handoff** (Stage 5). Pass `-NoClear`/`--no-clear` to keep scrollback between pauses, or `-NoPause`/`--no-pause` for unattended CI or transcript runs.
 - **Collapsed Headers & `[DOWNLOAD]` Status**: Collapses HTTP response headers into a single status line (`HTTP 200 OK (cache: HIT | 1111 bytes | application/vnd.oci.image.index.v1+json)`) and logs a `[DOWNLOAD]` status line for every saved manifest, SBOM, CBOM, public key, and detached signature.
 - **Parsed `Key : Value` Summaries & Verbosity Controls (`-Detailed`, `-RawJson`, `-ShowHeaders`)**: Parses all JSON responses (`/healthz`, `/v2/`, manifest platforms, ORAS referrers, SBOM packages, CBOM risk posture, `/catalog/vulnerabilities`, `/catalog/advisories`, `/catalog/crypto-risk`, and `/audit/provenance`) into compact, color-coded `Key : Value` summaries by default. Pass `-Detailed` to expand the full SBOM package list and all catalog entries, `-RawJson` to also dump full raw JSON bodies, and `-ShowHeaders` to expand all raw HTTP response headers plus `oras --debug` wire traces.
-- **ANSI Color Transcript Logging (`-TranscriptPath`)**: Writes a UTF-8 log file containing embedded ANSI SGR color escape sequences (`\x1b[...m`) so colorized runs can be replayed via `Get-Content .\demo-detailed.log` or `less -R` (ignored by Git via `.gitignore`).
+- **ANSI Color Transcript Logging (`-TranscriptPath` / `--transcript`)**: Writes a UTF-8 log file containing embedded ANSI SGR color escape sequences (`\x1b[...m`) so colorized runs can be replayed via `Get-Content .\demo-detailed.log` or `less -R` (ignored by Git via `.gitignore`). Interactive pause prompts stay out of the log file.
 
 ```powershell
-# Show usage & examples (no network calls)
+# PowerShell — Show usage & examples (no network calls)
 .\scripts\demo_container_acquisition_oras.ps1
 
-# Auto-derive namespace ('chainguard-cache') with compact parsed Key : Value summaries
+# Paginated live presentation (auto-derives 'chainguard-cache' and pauses per team section)
 .\scripts\demo_container_acquisition_oras.ps1 "chainguard/jre:latest"
 
-# Expand full SBOM package list + catalog entries and save an ANSI-colored transcript log
-.\scripts\demo_container_acquisition_oras.ps1 "chainguard/jre:latest" -Detailed -TranscriptPath ".\demo-detailed.log"
+# Keep terminal scrollback while still pausing between team banners
+.\scripts\demo_container_acquisition_oras.ps1 "chainguard/jre:latest" -NoClear
+
+# Unattended detailed run with ANSI-colored transcript log
+.\scripts\demo_container_acquisition_oras.ps1 "chainguard/jre:latest" -Detailed -NoPause -TranscriptPath ".\demo-detailed.log"
 
 # Include raw JSON bodies, all HTTP response headers, and ORAS --debug wire traces
 .\scripts\demo_container_acquisition_oras.ps1 "chainguard/jre:latest" -Detailed -RawJson -ShowHeaders
@@ -479,6 +483,17 @@ For Windows operators (PowerShell 5.1 and PowerShell 7+), the repository include
 
 # Fully qualified upstream reference (auto-maps 'ghcr.io' -> 'ghcr-cache' virtual route)
 .\scripts\demo_container_acquisition_oras.ps1 "ghcr.io/jsoehner/enterprise-command-center:sha-f84ba00" -Detailed
+```
+
+```bash
+# Bash — Paginated live presentation with Operations Team backstory banners
+./scripts/demo_container_acquisition_oras.sh "chainguard/jre:latest"
+
+# Pause between team sections without clearing terminal scrollback
+./scripts/demo_container_acquisition_oras.sh "chainguard/jre:latest" --no-clear
+
+# Unattended detailed run with ANSI transcript log
+./scripts/demo_container_acquisition_oras.sh "apache/airflow:slim-latest-python3.12" --namespace docker-cache --detailed --no-pause --transcript ./demo-detailed.log
 ```
 
 > [!TIP]
@@ -524,7 +539,8 @@ A newly acquired container artifact should be promoted to build/deploy pipelines
 
 ## 7. Related Documentation
 
-- [`scripts/demo_container_acquisition_oras.ps1`](../../scripts/demo_container_acquisition_oras.ps1) — Interactive PowerShell demo printing every HTTP request/response, 15s `HTTP 451` retry countdown, `oras` CLI command/output, signature check, and vulnerability scan verdict
+- [`scripts/demo_container_acquisition_oras.ps1`](../../scripts/demo_container_acquisition_oras.ps1) — Paginated PowerShell ORAS demo with Operations Team backstory banners, 15s `HTTP 451` retry countdown, `oras` CLI commands, dual signature checks, and vulnerability/provenance audits
+- [`scripts/demo_container_acquisition_oras.sh`](../../scripts/demo_container_acquisition_oras.sh) — Executable Bash parity edition of the paginated ORAS demo with identical team banners, controls (`--no-clear`, `--no-pause`), and verification gates
 - [`docs/operations-manual.md`](../operations-manual.md) — Section 4.6 (ORAS CLI Proofs), Section 5 (HTTP 451 Troubleshooting), Section 7 (End-to-End Signed Container Demo)
 - [`docs/reports/oras-supply-chain-security-architecture.md`](oras-supply-chain-security-architecture.md) — Enterprise ORAS & Post-Quantum Supply Chain Architecture
 - [`scripts/trusted_container_demo.sh`](../../scripts/trusted_container_demo.sh) — Interactive `curl`-based container layer, SBOM/CBOM, signature, and tamper-detection demo

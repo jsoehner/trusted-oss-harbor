@@ -6,19 +6,25 @@
 .DESCRIPTION
     Supports docs/reports/container-artifact-acquisition-and-oras-verification.md by printing
     every HTTP request, status code, relevant response headers, JSON payload previews, and
-    ORAS CLI command/output across the full lifecycle:
-      Stage 0: Registry health & OCI v2 conformance check (/healthz, /v2/)
-      Stage 1: Pull-through manifest request with 15-second retry timer on HTTP 451
-      Stage 2: Re-request via ORAS (resolve, manifest fetch, discover, blob fetch for SBOM & CBOM)
-      Stage 3: Public key & detached signature inspection (GPG .asc + NIST FIPS 204 ML-DSA-65 .mldsa65)
-      Stage 4: Vulnerability scan, advisories & HMAC-SHA384 provenance ledger verification
-      Stage 5: 6-Gate Approval Summary
+    ORAS CLI command/output across the full lifecycle, paginated into talk-track pages with
+    Operations Team use-case banners:
+      Stage 0   : [Platform Ops / SRE] Registry health & OCI v2 conformance (/healthz, /v2/)
+      Stage 1   : [Developers] Pull-through manifest request with 15s retry timer on HTTP 451
+      Stage 2A  : [Developers + ORAS] Immutable digest pinning (oras resolve, oras manifest fetch)
+      Stage 2B  : [Orchestrators / Pipeline Owners + ORAS] OCI 1.1 Referrers & SBOM/CBOM fetch
+      Stage 2C  : [Governance / AppSec] CBOM cryptographic risk, cert hygiene & PQC readiness
+      Stage 3   : [Orchestrators / Pipeline Owners] Hybrid GPG + NIST FIPS 204 ML-DSA-65 signatures
+      Stage 4   : [Governance / GRC] Vulnerabilities, advisories, crypto-risk & provenance ledger
+      Stage 5   : [Cross-Team Handoff] 6-Gate Approval Summary
 
 .EXAMPLE
     .\scripts\demo_container_acquisition_oras.ps1 "chainguard/jre:latest"
 
 .EXAMPLE
-    .\scripts\demo_container_acquisition_oras.ps1 "chainguard/jre:latest" -Detailed
+    .\scripts\demo_container_acquisition_oras.ps1 "chainguard/jre:latest" -NoClear
+
+.EXAMPLE
+    .\scripts\demo_container_acquisition_oras.ps1 "chainguard/jre:latest" -Detailed -NoPause
 
 .EXAMPLE
     .\scripts\demo_container_acquisition_oras.ps1 -Image "chainguard/python:latest" -RegistryHost "192.168.100.50:8080" -KeepProofDir
@@ -46,6 +52,9 @@ param(
     [switch]$Detailed,
     [switch]$RawJson,
     [switch]$ShowHeaders,
+    [Alias("NonInteractive", "Batch")]
+    [switch]$NoPause,
+    [switch]$NoClear,
     [string]$TranscriptPath = ""
 )
 
@@ -78,6 +87,11 @@ if ($PSBoundParameters.Count -eq 0) {
     Write-Host ""
     Write-Host "  # Registry host prefix is normalized automatically (e.g., ghcr.io -> ghcr-cache)" -ForegroundColor DarkGray
     Write-Host "  .\scripts\demo_container_acquisition_oras.ps1 `"ghcr.io/jsoehner/enterprise-command-center:sha-f84ba00`" -Detailed" -ForegroundColor Green
+    Write-Host ""
+    Write-Host "Presentation Controls:" -ForegroundColor White
+    Write-Host "  By default, the demo paginates between team sections and pauses so you can narrate." -ForegroundColor Gray
+    Write-Host "  -NoClear   : Keep interactive pauses without clearing the terminal between pages." -ForegroundColor Gray
+    Write-Host "  -NoPause   : Run continuously with no interactive pauses (ideal for CI or transcripts)." -ForegroundColor Gray
     Write-Host ""
     exit 0
 }
@@ -169,6 +183,125 @@ function Write-Banner {
     Write-Host $line -ForegroundColor DarkCyan
     Write-Host "  $Title" -ForegroundColor Cyan
     Write-Host $line -ForegroundColor DarkCyan
+}
+
+function Write-TeamBanner {
+    param(
+        [Parameter(Mandatory)][string]$Team,
+        [Parameter(Mandatory)][string]$RoleMission,
+        [Parameter(Mandatory)][string]$Backstory,
+        [Parameter(Mandatory)][string]$SecurityFocus,
+        [string]$OrasActions = "",
+        [Parameter(Mandatory)][string[]]$Highlights,
+        [ConsoleColor]$BorderColor = "Magenta",
+        [ConsoleColor]$TitleColor = "White"
+    )
+    $width = 76
+    $top    = "╔" + ("═" * ($width + 2)) + "╗"
+    $mid    = "╟" + ("─" * ($width + 2)) + "╢"
+    $bottom = "╚" + ("═" * ($width + 2)) + "╝"
+
+    $writeWrapped = {
+        param(
+            [string]$Label,
+            [string]$Text,
+            [ConsoleColor]$Color
+        )
+        $prefix = "{0,-14}: " -f $Label
+        $contPrefix = " " * $prefix.Length
+        $avail = $width - $prefix.Length
+        $words = $Text -split '\s+'
+        $line = ""
+        $isFirst = $true
+        foreach ($w in $words) {
+            if ([string]::IsNullOrEmpty($w)) { continue }
+            $cand = if ($line.Length -eq 0) { $w } else { "$line $w" }
+            if ($cand.Length -gt $avail -and $line.Length -gt 0) {
+                $p = if ($isFirst) { $prefix } else { $contPrefix }
+                Write-Host ("║ " + ($p + $line).PadRight($width) + " ║") -ForegroundColor $Color
+                $line = $w
+                $isFirst = $false
+            } else {
+                $line = $cand
+            }
+        }
+        if ($line.Length -gt 0) {
+            $p = if ($isFirst) { $prefix } else { $contPrefix }
+            Write-Host ("║ " + ($p + $line).PadRight($width) + " ║") -ForegroundColor $Color
+        }
+    }
+
+    Write-Host ""
+    Write-Host $top -ForegroundColor $BorderColor
+    & $writeWrapped "TEAM USE CASE" $Team $TitleColor
+    if (-not [string]::IsNullOrWhiteSpace($OrasActions)) {
+        & $writeWrapped "ORAS WORKFLOW" $OrasActions "Yellow"
+    }
+    Write-Host $mid -ForegroundColor $BorderColor
+    & $writeWrapped "ROLE & MISSION" $RoleMission "Cyan"
+    & $writeWrapped "THE BACKSTORY"  $Backstory   "White"
+    & $writeWrapped "SECURITY FOCUS" $SecurityFocus "DarkYellow"
+    Write-Host $mid -ForegroundColor $BorderColor
+    foreach ($h in $Highlights) {
+        $bulletAvail = $width - 4
+        $words = $h -split '\s+'
+        $line = ""
+        $isFirst = $true
+        foreach ($w in $words) {
+            if ([string]::IsNullOrEmpty($w)) { continue }
+            $cand = if ($line.Length -eq 0) { $w } else { "$line $w" }
+            if ($cand.Length -gt $bulletAvail -and $line.Length -gt 0) {
+                $p = if ($isFirst) { "  • " } else { "    " }
+                Write-Host ("║ " + ($p + $line).PadRight($width) + " ║") -ForegroundColor Gray
+                $line = $w
+                $isFirst = $false
+            } else {
+                $line = $cand
+            }
+        }
+        if ($line.Length -gt 0) {
+            $p = if ($isFirst) { "  • " } else { "    " }
+            Write-Host ("║ " + ($p + $line).PadRight($width) + " ║") -ForegroundColor Gray
+        }
+    }
+    Write-Host $bottom -ForegroundColor $BorderColor
+}
+
+$script:PauseDisabled = [bool]$NoPause
+$script:TotalDemoPages = 8
+
+function Wait-DemoPage {
+    param(
+        [Parameter(Mandatory)][int]$PageNumber,
+        [Parameter(Mandatory)][string]$NextTitle
+    )
+    $isRedirected = $false
+    try { $isRedirected = [Console]::IsInputRedirected } catch { $isRedirected = $false }
+
+    if ($script:PauseDisabled -or $isRedirected) {
+        return
+    }
+
+    Microsoft.PowerShell.Utility\Write-Host ""
+    Microsoft.PowerShell.Utility\Write-Host ("-" * 80) -ForegroundColor DarkGray
+    Microsoft.PowerShell.Utility\Write-Host ("  [Page {0}/{1}] Up Next: {2}" -f $PageNumber, $script:TotalDemoPages, $NextTitle) -ForegroundColor Yellow
+    Microsoft.PowerShell.Utility\Write-Host -NoNewline "  Press [Enter] to continue, [c] continuous mode, or [q] to quit: " -ForegroundColor DarkCyan
+    $reply = Read-Host
+    if ($null -ne $reply) {
+        $choice = $reply.Trim().ToLowerInvariant()
+        if ($choice -eq "q" -or $choice -eq "quit") {
+            Microsoft.PowerShell.Utility\Write-Host "  Demo ended by presenter." -ForegroundColor DarkYellow
+            exit 0
+        }
+        if ($choice -eq "c" -or $choice -eq "continue") {
+            $script:PauseDisabled = $true
+            Microsoft.PowerShell.Utility\Write-Host "  Continuing without further pauses..." -ForegroundColor DarkYellow
+            return
+        }
+    }
+    if (-not $NoClear) {
+        try { Clear-Host } catch {}
+    }
 }
 
 function Write-Section {
@@ -510,6 +643,12 @@ $Gates = [ordered]@{
 }
 
 try {
+    $isRedirectedStart = $false
+    try { $isRedirectedStart = [Console]::IsInputRedirected } catch {}
+    if (-not $script:PauseDisabled -and -not $NoClear -and -not $isRedirectedStart) {
+        try { Clear-Host } catch {}
+    }
+
     Write-Banner "TRUSTED OSS REGISTRY — CONTAINER ACQUISITION & ORAS VERIFICATION DEMO"
     Write-Host "  Registry URL  : $RegistryUrl" -ForegroundColor White
     Write-Host "  Namespace     : $Namespace ($NamespaceSource)" -ForegroundColor White
@@ -524,6 +663,14 @@ try {
         "COMPACT KEY/VALUE (pass -Detailed for expanded lists, -RawJson for raw JSON, -ShowHeaders for HTTP headers)"
     }
     Write-Host "  Output Mode   : $modeText" -ForegroundColor White
+    $pagingText = if ($script:PauseDisabled) {
+        "CONTINUOUS (-NoPause)"
+    } elseif ($NoClear) {
+        "PAGINATED (interactive pause per team section, no screen clear)"
+    } else {
+        "PAGINATED (interactive pause & screen clear per team section)"
+    }
+    Write-Host "  Presentation  : $pagingText" -ForegroundColor White
     Write-Host "  Proof Dir     : $ProofDir" -ForegroundColor White
 
     # Verify oras is available before starting
@@ -537,9 +684,32 @@ try {
         Write-Host "  ORAS CLI      : $($orasVer.ToString().Trim())" -ForegroundColor White
     }
 
+    Write-Host ""
+    Write-Host "  DEMO ROADMAP BY OPERATIONS TEAM:" -ForegroundColor Yellow
+    Write-Host "    1. Platform Ops / SRE             -> Stage 0  : Registry health & OCI v2 conformance" -ForegroundColor Gray
+    Write-Host "    2. Developers                     -> Stage 1  : Pull-through cache & HTTP 451 quarantine" -ForegroundColor Gray
+    Write-Host "    3. Developers (ORAS)              -> Stage 2A : Immutable digest pinning (oras resolve/fetch)" -ForegroundColor Gray
+    Write-Host "    4. Orchestrators / Pipeline Owners-> Stage 2B : OCI 1.1 Referrers & SBOM/CBOM (oras discover/blob)" -ForegroundColor Gray
+    Write-Host "    5. Governance / AppSec            -> Stage 2C : CBOM crypto risk, cert hygiene & PQC readiness" -ForegroundColor Gray
+    Write-Host "    6. Orchestrators / Pipeline Owners-> Stage 3  : Hybrid GPG + ML-DSA-65 signature gate" -ForegroundColor Gray
+    Write-Host "    7. Governance / GRC               -> Stage 4  : CVEs, advisories & HMAC-SHA384 provenance" -ForegroundColor Gray
+    Write-Host "    8. Cross-Team Handoff             -> Stage 5  : 6-Gate executive & production approval" -ForegroundColor Gray
+
+    Wait-DemoPage -PageNumber 0 -NextTitle "Stage 0 — Platform Ops / SRE (Registry Health & OCI v2)"
+
     # --------------------------------------------------------------------------
     # STAGE 0: Health & OCI v2 Conformance Check
     # --------------------------------------------------------------------------
+    Write-TeamBanner `
+        -Team "PLATFORM OPS / SRE" `
+        -RoleMission "Operates shared container registries, signing infrastructure, and cluster runtime platforms under strict uptime and zero-trust SLAs." `
+        -Backstory "Before onboarding engineering squads or rotating signing keys, the SRE runs a pre-flight check against the Trusted OSS Registry to confirm Gatekeeper is healthy, signing authority keys are loaded, and OCI v2 routing is live." `
+        -SecurityFocus "Preventing silent fail-open bypasses, verifying the active CVSS fail threshold, and confirming cryptographic signing is ready before traffic flows." `
+        -Highlights @(
+            "Verify Gatekeeper liveness, CVSS policy threshold & signing readiness",
+            "Confirm OCI v2 conformance for Docker, Podman, CRI-O, and ORAS"
+        ) `
+        -BorderColor DarkCyan
     Write-Banner "STAGE 0 — REGISTRY HEALTH & OCI V2 CONFORMANCE CHECK"
     Write-Section "0.1 Gatekeeper Liveness & Signing Authority Readiness"
     $hzResp = Invoke-LoggedHttpRequest -Uri "${RegistryUrl}/healthz" -ShowBodyPreview:$RawJson -MaxBodyLines 12
@@ -560,9 +730,22 @@ try {
         Write-Kv "Status"          (Get-Prop $v2 "status" "unknown") -ValueColor Green
     }
 
+    Wait-DemoPage -PageNumber 1 -NextTitle "Stage 1 — Developers (Pull-Through Acquisition & HTTP 451)"
+
     # --------------------------------------------------------------------------
     # STAGE 1: Uncached Container Pull-Through + 15-Second Timer Loop on HTTP 451
     # --------------------------------------------------------------------------
+    Write-TeamBanner `
+        -Team "DEVELOPERS" `
+        -RoleMission "Builds and ships application features quickly, relying on upstream base images (JRE, Python, Airflow) for local development and container builds." `
+        -Backstory "A developer needs a brand-new upstream image not yet in the cache and pulls it through the Trusted Registry. Gatekeeper intercepts the uncached image, returns HTTP 451 while quarantining, scanning, and signing it, then promotes it once clean." `
+        -SecurityFocus "Avoiding typosquatting, supply-chain malware, and unvetted internet pulls without waiting days on manual security approval tickets." `
+        -Highlights @(
+            "Request upstream images through the Trusted OSS pull-through cache",
+            "HTTP 451 signals Gatekeeper is scanning (ClamAV/CVE) & signing live",
+            "Prevents developers from pulling unscanned or malicious containers"
+        ) `
+        -BorderColor Green
     Write-Banner "STAGE 1 — PULL-THROUGH REQUEST & 15s TIMER RETRY LOOP ON HTTP 451"
     $acquired = $false
     $probeFile = Join-Path $ProofDir "manifest-probe.json"
@@ -625,10 +808,24 @@ try {
         throw "Artifact remained HTTP 451 after $MaxRetries attempts (likely permanently blocked by ClamAV or CVSS >= 7.0)."
     }
 
+    Wait-DemoPage -PageNumber 2 -NextTitle "Stage 2A — Developers with ORAS (Immutable Digest Pinning)"
+
     # --------------------------------------------------------------------------
-    # STAGE 2: Re-Request with ORAS & Verify SBOM / CBOM via OCI 1.1 Referrers
+    # STAGE 2A: Re-Request with ORAS — Immutable Digest Pinning (Developers)
     # --------------------------------------------------------------------------
-    Write-Banner "STAGE 2 — RE-REQUEST VIA ORAS & VERIFY SBOM + CBOM (OCI 1.1 REFERRERS)"
+    Write-TeamBanner `
+        -Team "DEVELOPERS (USING ORAS)" `
+        -RoleMission "Maintains Dockerfiles, devcontainers, and Helm values that must produce identical, reproducible builds from laptop to production." `
+        -Backstory "Once the image clears quarantine, the developer runs 'oras resolve' and 'oras manifest fetch' to lock the mutable tag (e.g. :latest) to an immutable @sha256: digest before committing their Dockerfile or Helm chart." `
+        -SecurityFocus "Eliminating mutable tag drift and tag-hijacking attacks where an upstream :latest tag is silently overwritten with compromised layers." `
+        -OrasActions "oras resolve  |  oras manifest fetch" `
+        -Highlights @(
+            "Resolve mutable tags (e.g. :latest) to an immutable SHA-256 digest",
+            "Fetch the signed OCI manifest and verify local SHA-256 byte integrity",
+            "Pin @sha256:... references in Dockerfiles, Helm charts & devcontainers"
+        ) `
+        -BorderColor Green
+    Write-Banner "STAGE 2A — DEVELOPER ORAS WORKFLOW: IMMUTABLE DIGEST PINNING"
     if ($null -eq $orasCmd) {
         throw "The 'oras' CLI is required for Stage 2. Install via 'winget install ORASProject.ORAS' (Windows) or 'brew install oras' (macOS/Linux) and re-run."
     }
@@ -654,6 +851,25 @@ try {
 
     $OrasReferrerRef = "${RegistryHost}/${Namespace}/${Repo}@${ManifestDigest}"
     $OrasDiscoverRef = if ($Namespace -eq "chainguard-cache") { $OrasReferrerRef } else { "${RegistryHost}/virtual/${Namespace}/${Repo}@${ManifestDigest}" }
+
+    Wait-DemoPage -PageNumber 3 -NextTitle "Stage 2B — Orchestrators & Pipeline Owners (ORAS Referrers & BOMs)"
+
+    # --------------------------------------------------------------------------
+    # STAGE 2B: Orchestrators & Pipeline Owners — ORAS Referrers & SBOM/CBOM
+    # --------------------------------------------------------------------------
+    Write-TeamBanner `
+        -Team "ORCHESTRATORS & PIPELINE OWNERS (USING ORAS)" `
+        -RoleMission "Owns CI/CD pipelines (GitHub Actions, Jenkins, ArgoCD, Tekton) and automated release gates that promote builds across environments." `
+        -Backstory "When a PR merges, the pipeline runs 'oras discover' and 'oras blob fetch' against the pinned digest to pull attached CycloneDX 1.6 SBOM & CBOM artifacts directly from the Trusted Registry—no custom APIs required." `
+        -SecurityFocus "Blocking unattested shadow dependencies, verifying every BOM blob matches its cryptographic digest, and enforcing automated policy gates at scale." `
+        -OrasActions "oras discover  |  oras blob fetch (OCI 1.1 Referrers)" `
+        -Highlights @(
+            "Discover CycloneDX 1.6 SBOM & CBOM attached to the image digest",
+            "Pull verifiable BOM blobs from the registry with standard ORAS CLI",
+            "Feed package inventory & BOM digests directly into CI/CD policy gates"
+        ) `
+        -BorderColor Yellow
+    Write-Banner "STAGE 2B — PIPELINE ORAS WORKFLOW: OCI 1.1 REFERRERS & SBOM/CBOM FETCH"
 
     Write-Section "2.3 Discover Attached CycloneDX 1.6 Referrers (Tree View)"
     $null = Invoke-LoggedCli -Command "oras" -Arguments (@("discover") + $OrasVerboseArgs + @("--artifact-type", "application/vnd.cyclonedx+json", "--format", "tree", $OrasDiscoverRef)) -AllowNonZeroExit
@@ -772,6 +988,25 @@ try {
         Write-JsonFilePreview -Label "SBOM JSON" -FilePath $SbomFile -MaxLines 0
     }
 
+    Wait-DemoPage -PageNumber 4 -NextTitle "Stage 2C — Governance / AppSec (CBOM Risk & PQC Posture)"
+
+    # --------------------------------------------------------------------------
+    # STAGE 2C: Governance & AppSec — Cryptographic Risk & PQC Readiness
+    # --------------------------------------------------------------------------
+    Write-TeamBanner `
+        -Team "GOVERNANCE, RISK & COMPLIANCE / APPSEC (USING ORAS)" `
+        -RoleMission "AppSec and Crypto-Governance specialists responsible for cryptographic standards, certificate hygiene, and CNSA 2.0 / NIST PQC migration roadmaps." `
+        -Backstory "Before granting an Authority to Operate (ATO) or quarterly crypto sign-off, AppSec inspects the ORAS referrer annotations and CBOM blob to evaluate real cryptographic exposure inside the image's filesystem layers." `
+        -SecurityFocus "Catching expired or weak certificates, legacy SHA-1 roots, active vs. passive weak ciphers, and Post-Quantum (ML-KEM / ML-DSA) adoption gaps." `
+        -OrasActions "Inspecting OCI 1.1 Referrer Annotations & CBOM Blob" `
+        -Highlights @(
+            "Separate Active vs. Passive cryptographic risks in container layers",
+            "Detect expired certs, SHA-1 truststore roots, and weak key sizes",
+            "Measure Post-Quantum (FIPS 203/204) compiled vs. coding adoption gaps"
+        ) `
+        -BorderColor Magenta
+    Write-Banner "STAGE 2C — GOVERNANCE WORKFLOW: CBOM CRYPTO RISK & PQC POSTURE"
+
     $cbomBannerColor = if ($certExpired -gt 0 -or $certWeakKeys -gt 0) {
         "Red"
     } elseif ($cbomStatus -eq "MANIFEST_ONLY_UNINSPECTED" -or $isLegacyInertCbom -or $activeRiskCount -gt 0 -or $certSha1Roots -gt 0) {
@@ -845,9 +1080,23 @@ try {
         $Gates.CbomVerified = "PASS ($cbomStatus | risk=$riskLevel | $pqcAdoption)"
     }
 
+    Wait-DemoPage -PageNumber 5 -NextTitle "Stage 3 — Orchestrators & Pipeline Owners (Hybrid Signatures)"
+
     # --------------------------------------------------------------------------
     # STAGE 3: Public Keys & Detached Signatures (GPG .asc + ML-DSA-65 .mldsa65)
     # --------------------------------------------------------------------------
+    Write-TeamBanner `
+        -Team "ORCHESTRATORS & PIPELINE OWNERS (ADMISSION GATE)" `
+        -RoleMission "Enforces zero-trust admission controls in CI/CD runners and Kubernetes clusters so only cryptographically verified artifacts can deploy." `
+        -Backstory "Right before staging or production deployment, the pipeline fetches the registry's public keys and detached signatures for the ORAS-pulled manifest, SBOM, and CBOM, verifying both classical GPG and NIST FIPS 204 ML-DSA-65 offline." `
+        -SecurityFocus "Preventing man-in-the-middle tampering, forged BOMs, and harvest-now-decrypt-later threats via fail-closed hybrid classical + PQC verification." `
+        -OrasActions "Verifying Manifest, SBOM & CBOM pulled via ORAS" `
+        -Highlights @(
+            "Validate Classical RSA-3072 GPG (.asc) detached signatures offline",
+            "Validate Post-Quantum NIST FIPS 204 ML-DSA-65 (.mldsa65) signatures",
+            "Enforce signed-only admission before any container runs in staging/prod"
+        ) `
+        -BorderColor Yellow
     Write-Banner "STAGE 3 — PUBLIC KEYS & DETACHED CRYPTOGRAPHIC SIGNATURES"
     Write-Section "3.1 Fetch Registry Public Signing Keys (RSA-3072 GPG & NIST FIPS 204 ML-DSA-65)"
     $GpgPubFile = Join-Path $ProofDir "trusted-oss-pubkey.asc"
@@ -988,9 +1237,22 @@ try {
         "FAIL"
     }
 
+    Wait-DemoPage -PageNumber 6 -NextTitle "Stage 4 — Governance / GRC (CVEs, Advisories & Provenance)"
+
     # --------------------------------------------------------------------------
     # STAGE 4: Vulnerability Scan, Advisories & Provenance Ledger Verification
     # --------------------------------------------------------------------------
+    Write-TeamBanner `
+        -Team "GOVERNANCE, RISK & COMPLIANCE (AUDIT & ASSURANCE)" `
+        -RoleMission "Internal auditors, SOC/SecOps, and compliance officers who maintain continuous evidence for SOC 2, ISO 27001, FedRAMP, and executive risk reporting." `
+        -Backstory "During an audit or zero-day incident response, GRC queries Gatekeeper's live vulnerability, advisory, crypto-risk, and tamper-evident HMAC-SHA384 provenance ledger to prove what was scanned, when, and under which policy." `
+        -SecurityFocus "Rapid zero-day blast-radius triage, continuous CVE/malware posture tracking, and non-repudiable cryptographic audit trails." `
+        -Highlights @(
+            "Audit live ClamAV malware & CVE verdicts against the CVSS policy gate",
+            "Review active security advisories and catalog-wide cryptographic risk",
+            "Verify the tamper-evident HMAC-SHA384 provenance ledger for audits"
+        ) `
+        -BorderColor Magenta
     Write-Banner "STAGE 4 — VULNERABILITY SCAN, ADVISORIES & PROVENANCE LEDGER"
 
     Write-Section "4.1 Live Vulnerability & Malware Posture (/catalog/vulnerabilities)"
@@ -1090,9 +1352,22 @@ try {
         }
     }
 
+    Wait-DemoPage -PageNumber 7 -NextTitle "Stage 5 — Cross-Team Handoff (6-Gate Approval Summary)"
+
     # --------------------------------------------------------------------------
     # STAGE 5: Final Approval Summary
     # --------------------------------------------------------------------------
+    Write-TeamBanner `
+        -Team "CROSS-TEAM HANDOFF (DEV -> PIPELINE -> GOVERNANCE)" `
+        -RoleMission "Shared release sign-off uniting Platform Ops, Developers, Pipeline Owners, and Governance around a single source of cryptographic truth." `
+        -Backstory "With all 6 gates evaluated, every operations team sees the same auditable verdict and digest-pinned reference—turning security from a manual bottleneck into a fast, verifiable handoff to production." `
+        -SecurityFocus "End-to-end software supply-chain integrity from upstream pull to production runtime with zero unverified gaps." `
+        -OrasActions "Promote verified @sha256 digest into production manifests" `
+        -Highlights @(
+            "Unified verdict across Platform Ops, Developers, Pipelines & GRC",
+            "Every artifact is digest-pinned, BOM-attested, dual-signed & clean"
+        ) `
+        -BorderColor Cyan
     Write-Banner "STAGE 5 — FINAL VERIFICATION SUMMARY"
     Write-Host ("  {0,-20}  {1}" -f "Gate", "Result") -ForegroundColor White
     Write-Host ("  {0,-20}  {1}" -f ("-" * 20), ("-" * 52)) -ForegroundColor DarkGray

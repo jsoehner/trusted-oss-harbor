@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Bash Parity ORAS Demo (`scripts/demo_container_acquisition_oras.sh`)**: Added an executable Bash counterpart to `scripts/demo_container_acquisition_oras.ps1` with identical CLI coverage (`--image`, `--registry-host`, `--namespace`, `--detailed`, `--raw-json`, `--show-headers`, `--no-clear`, `--no-pause`, `--transcript`), registry-host normalization, OCI 1.1 Referrers fallback, and dual GPG/ML-DSA-65 verification.
+
+### Changed
+- **Paginated ORAS Demo & Operations Team Banners (`scripts/demo_container_acquisition_oras.ps1`, `scripts/demo_container_acquisition_oras.sh`)**: Split the interactive demo into 8 paginated talk-track pages with screen clearing and presenter pauses (`Enter` to advance, `c` for continuous mode, `q` to quit; bypass with `-NoPause`/`--no-pause`, keep scrollback with `-NoClear`/`--no-clear`, auto-disabled on non-TTY stdin). Added 80-column word-wrapped persona banners (`ROLE & MISSION`, `THE BACKSTORY`, `SECURITY FOCUS`, and `ORAS WORKFLOW`) for **Platform Ops / SRE**, **Developers**, **Orchestrators & Pipeline Owners**, **Governance / AppSec**, and **Cross-Team Handoff** so live presenters can explain how each team uses ORAS and the Trusted Registry to perform its job.
+
 ## [2.0.0] - 2026-11-27
 
 ### Breaking Changes
