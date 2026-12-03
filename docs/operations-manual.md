@@ -977,7 +977,7 @@ docker run --rm apache/airflow@sha256:f22518ba835f4b73d6b75ff32c6b4eda10a5ef0aba
 
 ## 8. Frequently Asked Questions (FAQ) — Trusted OSS Software Components, Containers & Signed-Only Pipelines
 
-![Trusted OSS Harbor Unified Software & Container Verification Pipeline](images/trusted-oss-verification-flow.png)
+![Trusted OSS Harbor Unified Software, Homebrew & Container Pipeline](images/trusted-oss-verification-flow.png)
 
 *(Also available as a standalone reference in [`docs/FAQ.md`](FAQ.md).)*
 
@@ -1020,6 +1020,11 @@ Wire the reusable gate workflow [`client-templates/github-actions-verify-compone
 
 ### Q11: How do macOS developers configure Homebrew to cache and scan bottles through `trusted-oss-harbor`?
 Source [`client-templates/homebrew-trusted-oss.zsh`](../client-templates/homebrew-trusted-oss.zsh) (setting `HOMEBREW_API_DOMAIN=http://oss.jsigroup.local:8080/homebrew/api` and `HOMEBREW_BOTTLE_DOMAIN=http://oss.jsigroup.local:8080/homebrew/bottles`). Gatekeeper caches JSON API metadata with TTL refresh, quarantines and scans every bottle miss (ClamAV + OSV/Trivy `CVSS < 7.0`, fail-closed `HTTP 451`), attaches signed CycloneDX 1.6 SBOM/CBOM (`pkg:brew/<formula>`), and serves repeat LAN pulls immediately. See [Section 4.7](#47-configuring-homebrew-on-macos-homebrew_api_domain--homebrew_bottle_domain--adr-0014) and [ADR-0014](adr/0014-homebrew-macos-pull-through-cache-and-bottle-attestation.md).
+
+### Q12: How do I use `oras` to query a Homebrew component, see which bottles are quarantined (and why), and find safe versions to bump my local macOS packages?
+- **Query with `oras` + `/bom/lookup`:** Because Homebrew v4+ bottles are OCI artifacts on `ghcr.io/v2/homebrew/core/<formula>`, run `oras resolve`, `oras manifest fetch`, and `oras discover --artifact-type application/vnd.cyclonedx+json --format tree` against `oss.jsigroup.local:8080/virtual/ghcr-cache/homebrew/core/<formula>:<ver>`, or query `GET /bom/lookup?purl=pkg:brew/<formula>&bom_type=sbom&include_signatures=true`.
+- **Inspect quarantined bottles & block reasons:** Query `GET /catalog/advisories?ecosystem=homebrew` for `QUARANTINED` bottles, `cve_ids`, `max_cvss`, `superseded_by`, and `remediation_guidance`, and check `GET /audit/activity?limit=25` filtered to `ecosystem == "homebrew"` for real-time ClamAV, archive, or `CVSS >= 7.0` `HTTP 451` blocks.
+- **Bump local macOS packages:** Query `GET /catalog/vulnerabilities?ecosystem=homebrew&components=<formula>` to confirm the `CLEAN` `serving_latest_version`, run `brew upgrade <formula>` with `client-templates/homebrew-trusted-oss.zsh` sourced, or launch the Security Advisory Center UI with `open "http://oss.jsigroup.local:8080/catalog/advisories/dashboard"`. See [Question 12 in `docs/FAQ.md`](FAQ.md#12-how-do-i-use-oras-to-query-a-homebrew-software-component-see-which-homebrew-bottles-are-quarantined-and-why-and-get-known-safe-versions-to-bump-my-local-macos-packages) for copy-pasteable commands.
 
 
 

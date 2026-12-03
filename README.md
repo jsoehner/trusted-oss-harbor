@@ -14,7 +14,7 @@ Self-hosted, containerized **Trusted Open-Source Software (OSS) Supply Chain Pla
 
 ![Trusted OSS Harbor Security Capabilities & Pluggable Service Map](docs/images/trusted-oss-security-capabilities-map.png)
 
-![Trusted OSS Harbor Unified Software & Container Verification Pipeline](docs/images/trusted-oss-verification-flow.png)
+![Trusted OSS Harbor Unified Software, Homebrew & Container Pipeline](docs/images/trusted-oss-verification-flow.png)
 
 ```mermaid
 flowchart LR

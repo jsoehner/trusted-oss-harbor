@@ -1,8 +1,8 @@
 # Trusted OSS Harbor — Frequently Asked Questions (FAQ)
 
-![Trusted OSS Harbor Unified Software & Container Verification Pipeline](images/trusted-oss-verification-flow.png)
+![Trusted OSS Harbor Unified Software, Homebrew & Container Pipeline](images/trusted-oss-verification-flow.png)
 
-This standalone FAQ covers software component (PyPI, Maven) and OCI container verification, ORAS OCI 1.1 Referrers (SBOM/CBOM), dual-signature validation (GPG + NIST FIPS 204 ML-DSA-65), quarantine diagnostics, safe package upgrades, and signed-only pipeline enforcement in `trusted-oss-harbor`. For runnable walkthroughs, see [Section 4.6](operations-manual.md#46-pulling-signed-components--supporting-artifacts-with-oras-and-validating-the-proof), [Section 5](operations-manual.md#5-troubleshooting-http-451--debugging-component-lifecycle), and [Section 7](operations-manual.md#7-end-to-end-trusted-container-demo--inspecting-layers-sbomcbom-signatures--provenance-with-curl) of the Operations Manual, or run [`scripts/trusted_container_demo.sh`](../scripts/trusted_container_demo.sh) and [`scripts/demo_container_acquisition_oras.sh`](../scripts/demo_container_acquisition_oras.sh).
+This standalone FAQ covers software component (PyPI, Maven, Homebrew on macOS) and OCI container verification, ORAS OCI 1.1 Referrers (SBOM/CBOM), dual-signature validation (GPG + NIST FIPS 204 ML-DSA-65), quarantine diagnostics, safe package upgrades, and signed-only pipeline enforcement in `trusted-oss-harbor`. For runnable walkthroughs, see [Section 4.6](operations-manual.md#46-pulling-signed-components--supporting-artifacts-with-oras-and-validating-the-proof), [Section 4.7](operations-manual.md#47-configuring-homebrew-on-macos-homebrew_api_domain--homebrew_bottle_domain--adr-0014), [Section 5](operations-manual.md#5-troubleshooting-http-451--debugging-component-lifecycle), and [Section 7](operations-manual.md#7-end-to-end-trusted-container-demo--inspecting-layers-sbomcbom-signatures--provenance-with-curl) of the Operations Manual, or run [`scripts/trusted_container_demo.sh`](../scripts/trusted_container_demo.sh), [`scripts/demo_container_acquisition_oras.sh`](../scripts/demo_container_acquisition_oras.sh), and [`scripts/demo_software_component_oras.sh`](../scripts/demo_software_component_oras.sh).
 
 ---
 
@@ -301,4 +301,95 @@ Modern Homebrew (v4+) downloads formula metadata from a JSON API and prebuilt bi
    # Fetch signed CycloneDX 1.6 SBOM/CBOM by canonical Homebrew PURL
    curl -fsSL "http://oss.jsigroup.local:8080/bom/lookup?purl=pkg:brew/openssl@3&bom_type=sbom&include_signatures=true" | jq '{purl, artifact_sha256, has_gpg: (.signature_gpg|length>0), has_pqc: (.signature_mldsa65|length>0)}'
    ```
+
+---
+
+## 12. How do I use `oras` to query a Homebrew software component, see which Homebrew bottles are quarantined (and why), and get known-safe versions to bump my local macOS packages?
+
+Because modern Homebrew (v4+) packages binary bottles as **OCI artifacts** on `ghcr.io/v2/homebrew/core/<formula>`—and `trusted-oss-harbor` builds on open-source **CNCF Harbor** + Gatekeeper—you can inspect Homebrew bottle manifests and attached CycloneDX 1.6 SBOM/CBOM attestations with **`oras`**, then query Gatekeeper's advisory and catalog APIs to list quarantined bottles, inspect exact block reasons, and bump local macOS packages to verified safe versions.
+
+### Step 1 — Query a Homebrew Component and Its Signed BOMs with `oras` + `/bom/lookup`
+
+Use `oras` against Gatekeeper's GHCR virtual OCI cache to resolve a Homebrew formula's immutable bottle index digest, inspect per-macOS-architecture bottle blobs (`arm64_sequoia`, `sonoma`, etc.), and discover attached CycloneDX 1.6 SBOM/CBOM referrers:
+
+```bash
+export REGISTRY="oss.jsigroup.local:8080"
+export BREW_OCI="virtual/ghcr-cache/homebrew/core/openssl@3:3.4.0"
+
+# 1. Resolve the immutable OCI digest for the Homebrew bottle index
+oras resolve --plain-http "${REGISTRY}/${BREW_OCI}"
+
+# 2. Fetch the OCI index manifest to inspect platform bottle digests & annotations
+oras manifest fetch --plain-http "${REGISTRY}/${BREW_OCI}" \
+  | jq '{mediaType, manifests: [.manifests[] | {platform: .annotations["sh.brew.bottle.tag"], digest}]}'
+
+# 3. Discover attached CycloneDX 1.6 SBOM/CBOM referrers (including trusted-oss.crypto.* posture)
+oras discover --plain-http \
+  --artifact-type application/vnd.cyclonedx+json \
+  --format tree \
+  "${REGISTRY}/${BREW_OCI}"
+```
+
+For bottles pulled through `HOMEBREW_BOTTLE_DOMAIN` (`/homebrew/bottles/`), retrieve the same signed CycloneDX 1.6 SBOM/CBOM and detached GPG + ML-DSA-65 signatures by canonical Homebrew PURL (`pkg:brew/<formula>`):
+
+```bash
+curl -fsSL "http://${REGISTRY}/bom/lookup?purl=pkg:brew/openssl@3&bom_type=sbom&include_signatures=true" \
+  | jq '{purl, artifact_sha256, has_gpg_sig: (.signature_gpg | length > 0), has_pqc_sig: (.signature_mldsa65 | length > 0)}'
+```
+
+### Step 2 — See Which Homebrew Bottles Are Quarantined and Why
+
+Query `/catalog/advisories?ecosystem=homebrew` to list every `QUARANTINED` or `VULNERABLE` Homebrew formula with its **CVE IDs**, **CVSS score**, **severity**, clickable **OSV/NVD links**, **safe replacement version** (`superseded_by`), and ready-to-run **`remediation_guidance`**:
+
+```bash
+# List all quarantined Homebrew components and why Gatekeeper blocked them
+curl -fsSL "http://${REGISTRY}/catalog/advisories?ecosystem=homebrew" | jq '.advisories[] | {
+  formula: .component,
+  quarantined_version: .version,
+  status,
+  severity,
+  max_cvss,
+  cve_ids,
+  suggested_safe_version: (.superseded_by | if . == "" then "none cached yet" else . end),
+  remediation_guidance
+}'
+
+# Filter to a single Homebrew formula (e.g., openssl@3 or jq)
+curl -fsSL "http://${REGISTRY}/catalog/advisories?ecosystem=homebrew&component=openssl@3" | jq '.advisories'
+```
+
+To inspect real-time pull-through blocks (ClamAV malware detections, Zip-Slip/encrypted archive violations, or `CVSS >= 7.0` rejects that returned `HTTP 451`), filter `/audit/activity` for `homebrew`:
+
+```bash
+curl -fsSL "http://${REGISTRY}/audit/activity?limit=25" \
+  | jq '.events[] | select(.ecosystem == "homebrew" and (.event | test("BLOCKED|QUARANTINED"))) | {timestamp, event, component, version, details}'
+```
+
+### Step 3 — Find Updated Known-Safe Versions and Bump Local macOS Packages
+
+Query `/catalog/vulnerabilities?ecosystem=homebrew` to compare quarantined bottles against currently cached `CLEAN` versions and the active `serving_latest_version`:
+
+```bash
+curl -fsSL "http://${REGISTRY}/catalog/vulnerabilities?ecosystem=homebrew&components=openssl@3" | jq '{
+  cvss_threshold: .cvss_fail_threshold,
+  recommended_safe_version: (.history[0].serving_latest_version // "none"),
+  clean_cached_versions: [.components[] | select(.vulnerability_status == "CLEAN") | {version, tags, max_cvss, pqc_signed}],
+  quarantined_versions: [.quarantined[] | {version, max_cvss, cve_ids, reason: .cve_status, safe_replacement: .superseded_by}]
+}'
+```
+
+Then bump your local macOS packages using the verified safe version (with [`client-templates/homebrew-trusted-oss.zsh`](../client-templates/homebrew-trusted-oss.zsh) sourced so `HOMEBREW_API_DOMAIN` and `HOMEBREW_BOTTLE_DOMAIN` point at Gatekeeper):
+
+```zsh
+# Upgrade a single formula to the verified safe cached bottle
+brew upgrade openssl@3
+
+# Verify the formula's Trusted OSS posture after upgrading
+brew_trusted_verify openssl@3
+
+# Or open the Security Advisory Center UI in macOS Safari/Chrome to review all Homebrew advisories
+open "http://oss.jsigroup.local:8080/catalog/advisories/dashboard"
+```
+
+Operators can also subscribe to Homebrew-only alerts via RSS 2.0 at `http://oss.jsigroup.local:8080/catalog/advisories.rss?ecosystem=homebrew`.
 
