@@ -1,8 +1,8 @@
 # Trusted OSS Harbor — Frequently Asked Questions (FAQ)
 
-![Trusted OSS Harbor Signed-Only Container Verification Pipeline](images/trusted-container-verification-flow.png)
+![Trusted OSS Harbor Unified Software & Container Verification Pipeline](images/trusted-oss-verification-flow.png)
 
-This standalone FAQ covers container verification, OCI 1.1 Referrers (SBOM/CBOM), dual-signature validation (GPG + NIST FIPS 204 ML-DSA-65), provenance auditing, and signed-only pipeline enforcement in `trusted-oss-harbor`. For the full step-by-step walkthrough and runnable `curl` commands, see [Section 7 of the Operations Manual](operations-manual.md#7-end-to-end-trusted-container-demo--inspecting-layers-sbomcbom-signatures--provenance-with-curl) or run [`scripts/trusted_container_demo.sh`](../scripts/trusted_container_demo.sh).
+This standalone FAQ covers software component (PyPI, Maven) and OCI container verification, ORAS OCI 1.1 Referrers (SBOM/CBOM), dual-signature validation (GPG + NIST FIPS 204 ML-DSA-65), quarantine diagnostics, safe package upgrades, and signed-only pipeline enforcement in `trusted-oss-harbor`. For runnable walkthroughs, see [Section 4.6](operations-manual.md#46-pulling-signed-components--supporting-artifacts-with-oras-and-validating-the-proof), [Section 5](operations-manual.md#5-troubleshooting-http-451--debugging-component-lifecycle), and [Section 7](operations-manual.md#7-end-to-end-trusted-container-demo--inspecting-layers-sbomcbom-signatures--provenance-with-curl) of the Operations Manual, or run [`scripts/trusted_container_demo.sh`](../scripts/trusted_container_demo.sh) and [`scripts/demo_container_acquisition_oras.sh`](../scripts/demo_container_acquisition_oras.sh).
 
 ---
 
@@ -146,4 +146,104 @@ Gatekeeper aborts promotion, deletes the quarantined file, logs a `BLOCKED` even
 - **The image hash never changes.** `trusted-oss-harbor` does not rebuild, repackage, or mutate the upstream container manifest or any of its filesystem layers. The CycloneDX 1.6 SBOM, CBOM, GPG `.asc`, and ML-DSA-65 `.mldsa65` signatures attach externally via **OCI 1.1 Referrers** and sidecars—never inside the image manifest. For example, `apache/airflow:slim-latest-python3.12` (`linux/amd64`) keeps the exact same digest (`sha256:f22518ba835f4b73d6b75ff32c6b4eda10a5ef0abac18f2d7c11ceced8b651b2`) and all 24 layer digests as Docker Hub.
 - **Pulls are faster after the first cache miss, not slower.** Only the first pull of a new tag incurs a brief quarantine scan (ClamAV + OSV/Trivy + SBOM/CBOM + dual signing). Every subsequent pull hits the local TrueNAS ZFS cache (`X-Cache-Status: HIT`), avoiding internet latency and Docker Hub pull rate limits (`HTTP 429`).
 - **Existing pipelines pull only the image.** Standard `docker pull`, `podman pull`, or Kubernetes pulls fetch only the container manifest and layers—they do not download the SBOM, CBOM, or signature artifacts unless a verification step explicitly requests them. Your existing pipeline keeps working unchanged while still gaining fail-closed `HTTP 451` protection against malware and High/Critical CVEs.
+
+---
+
+## 10. How do I use `oras` to query a software component, see which versions are quarantined (and why), and get known-safe versions to bump my local packages?
+
+Pair **`oras`** (for OCI-packaged containers, ORAS software bundles, and attached CycloneDX 1.6 SBOM/CBOM referrers) with Gatekeeper's unified catalog APIs (covering **PyPI, Maven, and OCI** together) to inspect component contents, list quarantined versions with their block reasons, and pull exact upgrade commands.
+
+### Step 1 — Query a Component and Its Embedded Software Packages with `oras`
+
+For OCI containers or ORAS-stored software bundles, use `oras` to resolve the immutable digest, discover attached CycloneDX 1.6 SBOM/CBOM referrers (including `trusted-oss.crypto.*` risk annotations), and fetch the SBOM to list every embedded software package:
+
+```bash
+export REGISTRY="oss.jsigroup.local:8080"
+export COMPONENT="chainguard-cache/chainguard/jre:latest"
+
+# 1. Resolve the immutable digest and view attached SBOM/CBOM referrers
+oras resolve --plain-http "${REGISTRY}/${COMPONENT}"
+oras discover --plain-http \
+  --artifact-type application/vnd.cyclonedx+json \
+  --format tree \
+  "${REGISTRY}/${COMPONENT}"
+
+# 2. Fetch the CycloneDX 1.6 SBOM blob and list embedded software components
+SBOM_DIGEST=$(oras discover --plain-http \
+  --artifact-type application/vnd.cyclonedx+json \
+  --format json "${REGISTRY}/${COMPONENT}" \
+  | jq -r '.referrers[] | select(.annotations["io.cyclonedx.type"]=="sbom") | .digest')
+
+oras blob fetch --plain-http --output ./sbom.cdx.json \
+  "${REGISTRY}/chainguard-cache/chainguard/jre@${SBOM_DIGEST}"
+
+jq -r '.components[]? | "\(.name)@\(.version) (\(.purl // "n/a"))"' ./sbom.cdx.json
+```
+
+For native **PyPI** or **Maven** packages (served over `/pypi/` and `/maven/` rather than OCI `/v2/`), query `/bom/lookup` by Package URL (PURL) to retrieve the same signed CycloneDX 1.6 SBOM/CBOM and detached signatures:
+
+```bash
+curl -fsSL "http://${REGISTRY}/bom/lookup?purl=pkg:pypi/requests@2.32.3&bom_type=sbom&include_signatures=true" \
+  | jq '{purl, artifact_sha256, has_gpg_sig: (.signature_gpg | length > 0), has_pqc_sig: (.signature_mldsa65 | length > 0)}'
+```
+
+### Step 2 — List Quarantined Components and Why Gatekeeper Blocked Them
+
+Query `/catalog/advisories` to see every `QUARANTINED` or `VULNERABLE` component across `pypi`, `maven`, and `oci` (or filter to one ecosystem/component). Each record includes the exact **CVE IDs**, **CVSS score**, **severity**, clickable **OSV/NVD links**, the **safe replacement version** (`superseded_by`), and ready-to-run **`remediation_guidance`**:
+
+```bash
+# All quarantined/vulnerable components across PyPI, Maven, and OCI
+curl -fsSL "http://${REGISTRY}/catalog/advisories" | jq '.advisories[] | {
+  ecosystem,
+  component,
+  quarantined_version: .version,
+  status,
+  severity,
+  max_cvss,
+  cve_ids,
+  suggested_safe_version: (.superseded_by | if . == "" then "none cached yet" else . end),
+  remediation_guidance
+}'
+
+# Filter to a single software package (e.g., PyPI 'requests' or Maven 'spring-boot-starter-web')
+curl -fsSL "http://${REGISTRY}/catalog/advisories?ecosystem=pypi&component=requests" | jq '.advisories'
+```
+
+To inspect real-time pull-through blocks that never entered the trusted cache—such as **ClamAV malware detections**, **Zip-Slip / encrypted archive violations**, or **`CVSS >= 7.0` rejects**—check `/audit/activity`:
+
+```bash
+curl -fsSL "http://${REGISTRY}/audit/activity?limit=25" \
+  | jq '.events[] | select(.event | test("BLOCKED|QUARANTINED")) | {timestamp, event, ecosystem, component, version, details}'
+```
+
+### Step 3 — Find Updated Known-Safe Versions and Bump Local Packages
+
+Query `/catalog/vulnerabilities` to compare quarantined versions against every currently cached `CLEAN` version and the active `serving_latest_version`:
+
+```bash
+curl -fsSL "http://${REGISTRY}/catalog/vulnerabilities?ecosystem=pypi&components=requests" | jq '{
+  cvss_threshold: .cvss_fail_threshold,
+  recommended_safe_version: (.history[0].serving_latest_version // "none"),
+  clean_cached_versions: [.components[] | select(.vulnerability_status == "CLEAN") | {version, tags, max_cvss}],
+  quarantined_versions: [.quarantined[] | {version, max_cvss, cve_ids, reason: .cve_status, safe_replacement: .superseded_by}]
+}'
+```
+
+For a formatted terminal table—or to have `oss-engine` automatically pull, scan, dual-sign, and tag the newest clean upstream release when no safe version is cached yet—run [`scripts/catalog_frontend.py`](../scripts/catalog_frontend.py):
+
+```bash
+# View Cached (Releasable), Quarantined (Blocked + Reasons), and Active 'latest' tables
+python3 scripts/catalog_frontend.py --url "http://${REGISTRY}" --ecosystem pypi --components requests --advisories
+
+# If no clean replacement is cached yet, fetch, scan, and tag the newest safe upstream release
+GATEKEEPER_ADMIN_TOKEN="<token>" \
+  python3 scripts/catalog_frontend.py --url "http://${REGISTRY}" --ecosystem pypi --components requests --remediate --wait
+```
+
+Once you have the `recommended_safe_version` (or `superseded_by`), apply the suggested bump in your local project manifest:
+- **Python (`pyproject.toml` / `requirements.txt`)**: `uv add 'requests>=<safe_version>'` or `pip install 'requests==<safe_version>'`
+- **Java (`pom.xml` / `build.gradle`)**: update `<version>` to `<safe_version>`
+- **Containers (`Dockerfile` / Helm)**: pull the clean tag, resolve its digest with `oras resolve`, and pin `FROM <repo>@sha256:<digest>`
+
+You can also browse safe upgrade targets in the zero-JS **Security Advisory Center** (`http://oss.jsigroup.local:8080/catalog/advisories/dashboard`) or subscribe to the RSS 2.0 feed (`http://oss.jsigroup.local:8080/catalog/advisories.rss`).
 

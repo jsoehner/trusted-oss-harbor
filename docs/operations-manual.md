@@ -951,7 +951,9 @@ docker run --rm apache/airflow@sha256:f22518ba835f4b73d6b75ff32c6b4eda10a5ef0aba
 
 ---
 
-## 8. Frequently Asked Questions (FAQ) — Trusted OSS Container Verification & Signed-Only Pipelines
+## 8. Frequently Asked Questions (FAQ) — Trusted OSS Software Components, Containers & Signed-Only Pipelines
+
+![Trusted OSS Harbor Unified Software & Container Verification Pipeline](images/trusted-oss-verification-flow.png)
 
 *(Also available as a standalone reference in [`docs/FAQ.md`](FAQ.md).)*
 
@@ -984,6 +986,11 @@ Wire the reusable gate workflow [`client-templates/github-actions-verify-compone
 - **No hash change:** `trusted-oss-harbor` never mutates or repackages the upstream container manifest or layers. SBOM, CBOM, GPG `.asc`, and ML-DSA-65 `.mldsa65` proofs attach externally via **OCI 1.1 Referrers** and sidecars, so the manifest digest (e.g., `sha256:f22518ba835f4b73d6b75ff32c6b4eda10a5ef0abac18f2d7c11ceced8b651b2` for `apache/airflow:slim-latest-python3.12`) and every layer hash match the public registry byte-for-byte.
 - **Faster repeat pulls:** Only the first cache miss runs the quarantine scan and signing step. All subsequent pulls serve from local ZFS cache (`X-Cache-Status: HIT`), avoiding WAN latency and Docker Hub rate limits.
 - **Zero extra payload on standard pulls:** Standard `docker pull` / `podman pull` commands fetch only the container image and layers—not the attached SBOM, CBOM, or signatures—unless your pipeline explicitly queries them.
+
+### Q10: How do I use `oras` to query a software component, see which versions are quarantined (and why), and find updated safe versions to bump my local packages?
+- **Query component contents & BOMs with `oras`:** Run `oras resolve` and `oras discover --artifact-type application/vnd.cyclonedx+json --format tree` on OCI containers or ORAS bundles, then pull the attached SBOM with `oras blob fetch` to inspect embedded software packages. For native PyPI and Maven packages, query `GET /bom/lookup?purl=pkg:pypi/...` or `pkg:maven/...` for the same signed CycloneDX 1.6 SBOM/CBOM.
+- **Inspect quarantined versions & reasons:** Query `GET /catalog/advisories` (filterable by `?ecosystem=` and `?component=`) to list `QUARANTINED` and `VULNERABLE` versions with their `cve_ids`, `max_cvss`, `severity`, `superseded_by` safe version, and `remediation_guidance`. Query `GET /audit/activity?limit=25` for real-time `BLOCKED` pull-through reasons (ClamAV malware match, archive guard violation, or `CVSS >= 7.0`).
+- **Bump local packages to known-safe versions:** Query `GET /catalog/vulnerabilities?ecosystem=<eco>&components=<name>` or run `python3 scripts/catalog_frontend.py --ecosystem <eco> --components <name> --advisories` (add `--remediate --wait` to fetch, scan, and tag the newest clean upstream release if none is cached yet), then apply the `superseded_by` / `serving_latest_version` bump in `pyproject.toml`, `requirements.txt`, `pom.xml`, `build.gradle`, or your pinned `@sha256:` `Dockerfile`. See [Question 10 in `docs/FAQ.md`](FAQ.md#10-how-do-i-use-oras-to-query-a-software-component-see-which-versions-are-quarantined-and-why-and-get-known-safe-versions-to-bump-my-local-packages) for copy-pasteable commands.
 
 
 
