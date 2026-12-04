@@ -1519,6 +1519,26 @@ async def get_virtual_oci_blob(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    # Serve attached OCI 1.1 Referrers CycloneDX CBOM/SBOM blobs before upstream pull-through.
+    if digest == base_digest:
+        manifests_dir = _resolve_oci_manifests_dir(settings, registry_alias, repo_path)
+        target_hex = base_digest.split(":", 1)[1]
+        if manifests_dir.is_dir():
+            for bom_file in manifests_dir.iterdir():
+                if bom_file.is_symlink() or not bom_file.is_file():
+                    continue
+                if not bom_file.name.endswith((".cbom.cdx.json", ".sbom.cdx.json")):
+                    continue
+                if compute_file_sha256(bom_file) == target_hex:
+                    return FileResponse(
+                        bom_file,
+                        media_type="application/vnd.cyclonedx+json",
+                        headers={
+                            "Docker-Content-Digest": f"sha256:{target_hex}",
+                            "Docker-Distribution-API-Version": "registry/2.0",
+                        },
+                    )
+
     base_file, cache_status = await ensure_oci_blob_cached(
         repo_path=repo_path,
         base_digest=base_digest,
