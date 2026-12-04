@@ -1026,6 +1026,11 @@ Source [`client-templates/homebrew-trusted-oss.zsh`](../client-templates/homebre
 - **Inspect quarantined bottles & block reasons:** Query `GET /catalog/advisories?ecosystem=homebrew` for `QUARANTINED` bottles, `cve_ids`, `max_cvss`, `superseded_by`, and `remediation_guidance`, and check `GET /audit/activity?limit=25` filtered to `ecosystem == "homebrew"` for real-time ClamAV, archive, or `CVSS >= 7.0` `HTTP 451` blocks.
 - **Bump local macOS packages:** Query `GET /catalog/vulnerabilities?ecosystem=homebrew&components=<formula>` to confirm the `CLEAN` `serving_latest_version`, run `brew upgrade <formula>` with `client-templates/homebrew-trusted-oss.zsh` sourced, or launch the Security Advisory Center UI with `open "http://oss.jsigroup.local:8080/catalog/advisories/dashboard"`. See [Question 12 in `docs/FAQ.md`](FAQ.md#12-how-do-i-use-oras-to-query-a-homebrew-software-component-see-which-homebrew-bottles-are-quarantined-and-why-and-get-known-safe-versions-to-bump-my-local-macos-packages) for copy-pasteable commands.
 
+### Q13: How do I use the Trusted Registry with LLMs (and harnesses like Pi) and switch `llama.cpp` from Hugging Face to `oras`?
+- **Store & attest weights in Harbor with `oras`:** Push scanned GGUF weights with `oras push --artifact-type application/vnd.gguf.model` and attach CycloneDX 1.6 SBOM/CBOM and ML-DSA-65 attestations with `oras attach`.
+- **Replace `llama-server -hf` with `oras pull` + offline `-m`:** Run `oras resolve`, `oras discover --format tree`, and `oras pull` by immutable `@sha256:` digest into `~/.cache/trusted-models/`, export `HF_HUB_OFFLINE=1`, and launch `llama-server -m <local.gguf> --alias trusted/<model> --port 8081`.
+- **Connect Pi (or any OpenAI-compatible harness):** Add a `trusted-llama` provider in `~/.pi/agent/models.json` pointing to `http://127.0.0.1:8081/v1` and run `pi --provider trusted-llama --model trusted/<model>`. See [Question 13 in `docs/FAQ.md`](FAQ.md#13-how-do-i-use-the-trusted-registry-with-llms-and-harnesses-like-pi-and-change-llamacpp-to-pull-from-the-trusted-registry-via-oras-instead-of-hugging-face-directly) for full commands and JSON config.
+
 
 
 

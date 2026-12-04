@@ -395,3 +395,107 @@ open "http://oss.jsigroup.local:8080/catalog/advisories/dashboard"
 
 Operators can also subscribe to Homebrew-only alerts via RSS 2.0 at `http://oss.jsigroup.local:8080/catalog/advisories.rss?ecosystem=homebrew`.
 
+---
+
+## 13. How do I use the Trusted Registry with LLMs (and harnesses like Pi) and change `llama.cpp` to pull from the Trusted Registry via `oras` instead of Hugging Face directly?
+
+Pulling GGUF or Safetensors weights directly from `huggingface.co` (for example with `llama-server -hf ...`) bypasses antivirus scanning, CycloneDX SBOM/CBOM lineage, and dual-signature verification—and exposes workstations to mutable upstream branches. Instead, store vetted model weights as **OCI artifacts** in **CNCF Harbor** via **`oras`**, verify their attached SBOM/CBOM and dual signatures, and point `llama.cpp` and agent harnesses like **Pi** at the verified local model.
+
+### Step 1 — Publish a Vetted Model & Attestations into Harbor with `oras` (One-Time Ingest)
+
+After scanning the GGUF model with ClamAV and generating its CycloneDX 1.6 SBOM/CBOM and dual signatures (`.asc` + `.mldsa65`), push the model and attach its OCI 1.1 Referrers to Harbor:
+
+```bash
+export HARBOR_REGISTRY="oss.jsigroup.local:8880"
+export MODEL_REPO="${HARBOR_REGISTRY}/ai-models/qwen2.5-coder-14b"
+
+# 1. Push the vetted GGUF weights and model card as an OCI artifact
+oras push --plain-http "${MODEL_REPO}:q4_k_m" \
+  --artifact-type application/vnd.gguf.model \
+  qwen2.5-coder-14b-instruct-q4_k_m.gguf:application/octet-stream \
+  model-card.json:application/json
+
+# 2. Attach CycloneDX 1.6 SBOM/CBOM and NIST FIPS 204 ML-DSA-65 attestation via OCI 1.1 Referrers
+oras attach --plain-http \
+  --artifact-type application/vnd.cyclonedx+json \
+  "${MODEL_REPO}:q4_k_m" \
+  ./qwen2.5-coder-14b.sbom.cdx.json
+
+oras attach --plain-http \
+  --artifact-type application/vnd.fips204.attestation \
+  "${MODEL_REPO}:q4_k_m" \
+  ./qwen2.5-coder-14b.mldsa65
+```
+
+### Step 2 — Replace Direct Hugging Face Pulls in `llama.cpp` with `oras` Digest-Pinned Pulls
+
+Stop passing `-hf` / `--hf-repo` to `llama-server` or `llama-cli` (which downloads directly from `huggingface.co`):
+
+```bash
+# BEFORE — pulls directly from Hugging Face (unscanned, mutable tag, external WAN traffic)
+# llama-server -hf Qwen/Qwen2.5-Coder-14B-Instruct-GGUF:Q4_K_M --port 8081
+```
+
+Instead, resolve the immutable digest with `oras`, inspect its attached SBOM/signature referrers, pull the verified GGUF file from your local Harbor cache, and launch `llama-server` offline (`HF_HUB_OFFLINE=1` prevents any fallback to Hugging Face):
+
+```bash
+# AFTER — pull from Trusted OSS Harbor via ORAS, verify referrers, and run llama-server offline
+export HARBOR_REGISTRY="oss.jsigroup.local:8880"
+export MODEL_REPO="${HARBOR_REGISTRY}/ai-models/qwen2.5-coder-14b"
+export MODEL_DIR="${HOME}/.cache/trusted-models/qwen2.5-coder-14b"
+export HF_HUB_OFFLINE=1
+mkdir -p "${MODEL_DIR}"
+
+# 1. Resolve the tag to an immutable SHA-256 digest
+MODEL_DIGEST=$(oras resolve --plain-http "${MODEL_REPO}:q4_k_m")
+echo "Pinned model digest: ${MODEL_DIGEST}"
+
+# 2. Inspect attached SBOM/CBOM and post-quantum signature referrers
+oras discover --plain-http --format tree "${MODEL_REPO}@${MODEL_DIGEST}"
+
+# 3. Pull the verified GGUF weights from the local ZFS-backed Harbor cache
+oras pull --plain-http "${MODEL_REPO}@${MODEL_DIGEST}" -o "${MODEL_DIR}"
+
+# 4. Serve the verified local GGUF with llama.cpp (OpenAI-compatible /v1 API)
+llama-server \
+  -m "${MODEL_DIR}/qwen2.5-coder-14b-instruct-q4_k_m.gguf" \
+  --alias "trusted/qwen2.5-coder-14b" \
+  --host 127.0.0.1 \
+  --port 8081 \
+  --ctx-size 32768
+```
+
+*(Optionally pull and verify the detached `.asc` and `.mldsa65` signatures against `/keys/trusted-oss-pubkey.asc` and `/keys/trusted-oss-mldsa65.pub` using `gpg --verify` and `python3 client-templates/pqc-verify.py` before starting `llama-server`.)*
+
+### Step 3 — Point an Agent Harness Like Pi (`pi`) at the Trusted Local `llama-server`
+
+Register your local `llama-server` endpoint as an OpenAI-compatible provider in `~/.pi/agent/models.json`:
+
+```json
+{
+  "providers": {
+    "trusted-llama": {
+      "baseUrl": "http://127.0.0.1:8081/v1",
+      "api": "openai-completions",
+      "apiKey": "trusted-local",
+      "models": [
+        {
+          "id": "trusted/qwen2.5-coder-14b",
+          "name": "Qwen 2.5 Coder 14B (Trusted OSS Harbor)",
+          "contextWindow": 32768,
+          "maxTokens": 8192
+        }
+      ]
+    }
+  }
+}
+```
+
+Then launch **Pi** against the verified local model:
+
+```bash
+pi --provider trusted-llama --model trusted/qwen2.5-coder-14b
+```
+
+Every inference request now runs against an immutable, virus-scanned, SBOM-attested, dual-signed model pulled via `oras` from your local Trusted OSS Harbor registry—with zero runtime calls to Hugging Face.
+
