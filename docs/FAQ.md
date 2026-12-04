@@ -1,5 +1,7 @@
 # Trusted OSS Harbor — Frequently Asked Questions (FAQ)
 
+![Trusted OSS Harbor Unified Registry for AI Models, Software & Containers](images/trusted-registry-unified-ecosystem-infographic.png)
+
 ![Trusted OSS Harbor Unified Software, Homebrew & Container Pipeline](images/trusted-oss-verification-flow.png)
 
 This standalone FAQ covers software component (PyPI, Maven, Homebrew on macOS) and OCI container verification, ORAS OCI 1.1 Referrers (SBOM/CBOM), dual-signature validation (GPG + NIST FIPS 204 ML-DSA-65), quarantine diagnostics, safe package upgrades, and signed-only pipeline enforcement in `trusted-oss-harbor`. For runnable walkthroughs, see [Section 4.6](operations-manual.md#46-pulling-signed-components--supporting-artifacts-with-oras-and-validating-the-proof), [Section 4.7](operations-manual.md#47-configuring-homebrew-on-macos-homebrew_api_domain--homebrew_bottle_domain--adr-0014), [Section 5](operations-manual.md#5-troubleshooting-http-451--debugging-component-lifecycle), and [Section 7](operations-manual.md#7-end-to-end-trusted-container-demo--inspecting-layers-sbomcbom-signatures--provenance-with-curl) of the Operations Manual, or run [`scripts/trusted_container_demo.sh`](../scripts/trusted_container_demo.sh), [`scripts/demo_container_acquisition_oras.sh`](../scripts/demo_container_acquisition_oras.sh), and [`scripts/demo_software_component_oras.sh`](../scripts/demo_software_component_oras.sh).
