@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+import hashlib
 import json
 import logging
 import os
@@ -914,6 +915,111 @@ async def fetch_upstream_oci_layers_for_bom(
     return layer_paths
 
 
+_OCI_SHA256_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
+
+
+async def _fetch_oci_bearer_token(
+    client: httpx.AsyncClient,
+    base: str,
+    repo_path: str,
+    www_authenticate: str,
+) -> str:
+    """Negotiate an RFC 6750 Bearer token from an OCI registry WWW-Authenticate challenge."""
+    challenge = _parse_www_authenticate_bearer(www_authenticate)
+    realm = challenge.get("realm", "")
+    token_params: dict[str, str] = {}
+    if realm.startswith(("https://", "http://")):
+        if challenge.get("service"):
+            token_params["service"] = challenge["service"]
+        token_params["scope"] = challenge.get("scope") or f"repository:{repo_path}:pull"
+        token_url = realm
+    else:
+        token_url = f"{base}/token"
+        token_params["scope"] = f"repository:{repo_path}:pull"
+
+    _validate_http_url(token_url)
+    token_resp = await client.get(token_url, params=token_params)
+    if token_resp.status_code == 200:
+        token_json = token_resp.json()
+        return token_json.get("token") or token_json.get("access_token") or ""
+    return ""
+
+
+async def fetch_upstream_oci_blob(
+    upstream_base_url: str,
+    repo_path: str,
+    digest: str,
+    staged_file: Path,
+    max_bytes: int,
+) -> None:
+    """Stream an OCI blob (e.g. Homebrew bottle tar.gz or image layer) with Bearer auth and SHA-256 verification."""
+    if not _OCI_SHA256_DIGEST_RE.match(digest):
+        raise HTTPException(status_code=400, detail=f"Invalid OCI blob digest: {digest}")
+
+    base = upstream_base_url.rstrip("/")
+    blob_url = f"{base}/v2/{repo_path}/blobs/{digest}"
+    _validate_http_url(blob_url)
+    staged_file.parent.mkdir(parents=True, exist_ok=True)
+
+    async def _stream_once(client: httpx.AsyncClient, headers: dict[str, str]) -> tuple[int, str]:
+        async with client.stream("GET", blob_url, headers=headers) as resp:
+            if resp.status_code == 401:
+                www_auth = resp.headers.get("www-authenticate", "")
+                token = await _fetch_oci_bearer_token(client, base, repo_path, www_auth)
+                return 401, token
+            if resp.status_code != 200:
+                return resp.status_code, ""
+
+            content_len = resp.headers.get("content-length")
+            if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Upstream OCI blob exceeds maximum allowed size ({max_bytes} bytes)",
+                )
+
+            hasher = hashlib.sha256()
+            written = 0
+            try:
+                with staged_file.open("wb") as fh:
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"Upstream OCI blob exceeds maximum allowed size ({max_bytes} bytes)",
+                            )
+                        hasher.update(chunk)
+                        fh.write(chunk)
+            except Exception:
+                staged_file.unlink(missing_ok=True)
+                raise
+
+            actual_digest = f"sha256:{hasher.hexdigest()}"
+            if actual_digest != digest:
+                staged_file.unlink(missing_ok=True)
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        f"Upstream OCI blob digest mismatch for {repo_path}@{digest}: "
+                        f"got {actual_digest}"
+                    ),
+                )
+            return 200, ""
+
+    async with httpx.AsyncClient(follow_redirects=True, timeout=120.0) as client:
+        headers: dict[str, str] = {}
+        status_code, token = await _stream_once(client, headers)
+        if status_code == 401 and token:
+            headers["Authorization"] = f"Bearer {token}"
+            status_code, _ = await _stream_once(client, headers)
+
+        if status_code != 200:
+            raise HTTPException(
+                status_code=404,
+                detail=f"OCI blob not found upstream: {repo_path}@{digest} (HTTP {status_code})",
+            )
+
+
 async def ensure_maven_artifact_cached(
     base_rel_path: str, settings: Settings, app_instance: FastAPI | None = None
 ) -> tuple[Path, str]:
@@ -1119,6 +1225,60 @@ async def ensure_oci_manifest_cached(
         return base_file, "MISS"
 
 
+async def ensure_oci_blob_cached(
+    repo_path: str,
+    base_digest: str,
+    settings: Settings,
+    upstream_base_url: str | None = None,
+    cache_namespace: str = "chainguard-cache",
+    app_instance: FastAPI | None = None,
+) -> tuple[Path, str]:
+    """Ensure an OCI blob (e.g. Homebrew bottle or image layer) is cached, scanned, and signed."""
+    if not _OCI_SHA256_DIGEST_RE.match(base_digest):
+        raise HTTPException(status_code=400, detail=f"Invalid OCI blob digest: {base_digest}")
+
+    rel_blob_path = f"{repo_path}/blobs/{base_digest}"
+    cache_root = (
+        settings.harbor_oci_cache_dir
+        if cache_namespace == "chainguard-cache"
+        else settings.oss_data_root / "harbor" / "registry" / cache_namespace
+    )
+    base_file = resolve_safe_relative_path(cache_root, rel_blob_path)
+    if base_file.exists():
+        logger.info("[CACHE] HIT ecosystem=oci-blob namespace=%s artifact=%s", cache_namespace, rel_blob_path)
+        _record_artifact_requested(settings, "oci", rel_blob_path, "HIT")
+        return base_file, "HIT"
+
+    if not settings.auto_promote_clean_artifacts:
+        raise HTTPException(status_code=404, detail="Cached OCI blob not found")
+
+    lock = _get_artifact_lock(app_instance or app, f"oci-blob:{cache_namespace}:{rel_blob_path}")
+    async with lock:
+        if base_file.exists():
+            return base_file, "HIT"
+
+        staged_file = resolve_safe_relative_path(
+            settings.quarantine_dir, f"oci/{cache_namespace}/{rel_blob_path}"
+        )
+        await fetch_upstream_oci_blob(
+            upstream_base_url=upstream_base_url or settings.upstream_chainguard_url,
+            repo_path=repo_path,
+            digest=base_digest,
+            staged_file=staged_file,
+            max_bytes=settings.max_artifact_bytes,
+        )
+
+        await quarantine_scan_sign_and_promote(
+            staged_file=staged_file,
+            dest_file=base_file,
+            ecosystem="oci-harbor",
+            artifact_rel_path=f"{cache_namespace}/{rel_blob_path}",
+            settings=settings,
+        )
+        _record_artifact_requested(settings, "oci", rel_blob_path, "MISS")
+        return base_file, "MISS"
+
+
 @app.api_route("/healthz", methods=["GET", "HEAD"])
 async def healthz(
     request: Request,
@@ -1305,6 +1465,98 @@ async def get_virtual_oci_manifest(
         headers={
             "X-Cache-Status": cache_status,
             "Docker-Content-Digest": f"sha256:{digest_val}",
+            "Docker-Distribution-API-Version": "registry/2.0",
+        },
+    )
+
+
+@app.api_route("/v2/virtual/{registry_alias}/{repo_path:path}/blobs/{digest}", methods=["GET", "HEAD"])
+async def get_virtual_oci_blob(
+    registry_alias: str,
+    repo_path: str,
+    digest: str,
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+) -> FileResponse:
+    """Virtual OCI Blob Proxy: pull on miss (e.g. Homebrew bottles on ghcr.io), scan, sign, and serve."""
+    upstream_base = OCI_REGISTRY_ALIASES.get(registry_alias)
+    if not upstream_base:
+        raise HTTPException(
+            status_code=404,
+            detail=f"Unknown virtual OCI registry alias: {registry_alias}",
+        )
+
+    cache_root = (
+        settings.harbor_oci_cache_dir
+        if registry_alias == "chainguard-cache"
+        else settings.oss_data_root / "harbor" / "registry" / registry_alias
+    )
+
+    base_digest = digest
+    for suffix in (
+        ".sbom.cdx.json.asc",
+        ".sbom.cdx.json.mldsa65",
+        ".sbom.cdx.json",
+        ".cbom.cdx.json.asc",
+        ".cbom.cdx.json.mldsa65",
+        ".cbom.cdx.json",
+        ".asc",
+        ".mldsa65",
+        ".sha256",
+        ".sha384",
+        ".sha512",
+    ):
+        if digest.endswith(suffix):
+            base_digest = digest[: -len(suffix)]
+            break
+
+    if not _OCI_SHA256_DIGEST_RE.match(base_digest):
+        raise HTTPException(status_code=400, detail=f"Invalid OCI blob digest: {base_digest}")
+
+    rel_requested = f"{repo_path}/blobs/{digest}"
+    try:
+        requested_file = resolve_safe_relative_path(cache_root, rel_requested)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    base_file, cache_status = await ensure_oci_blob_cached(
+        repo_path=repo_path,
+        base_digest=base_digest,
+        settings=settings,
+        upstream_base_url=settings.upstream_chainguard_url if registry_alias == "chainguard-cache" else upstream_base,
+        cache_namespace=registry_alias,
+        app_instance=request.app,
+    )
+
+    if not requested_file.exists():
+        raise HTTPException(status_code=404, detail="Cached OCI blob companion not found")
+
+    base_sig = base_file.with_name(f"{base_file.name}.asc")
+    if requested_file.name.endswith(".mldsa65") and settings.pqc_signing_enabled:
+        target_for_sig = requested_file.with_name(requested_file.name[: -len(".mldsa65")])
+        if not verify_artifact_mldsa65(target_for_sig, requested_file, settings.mldsa_public_key_path):
+            raise HTTPException(
+                status_code=403,
+                detail="Integrity violation: OCI blob lacks a valid Trusted OSS ML-DSA-65 PQC signature",
+            )
+    elif not verify_artifact_signature(base_file, base_sig, settings.gnupghome):
+        raise HTTPException(
+            status_code=403,
+            detail="Integrity violation: OCI blob lacks a valid Trusted OSS GPG signature",
+        )
+
+    media_type = "application/octet-stream"
+    if digest.endswith((".asc", ".mldsa65", ".sha256", ".sha384", ".sha512")):
+        media_type = "text/plain; charset=utf-8"
+    elif digest.endswith(".cdx.json"):
+        media_type = "application/vnd.cyclonedx+json"
+
+    return FileResponse(
+        requested_file,
+        media_type=media_type,
+        headers={
+            "X-Cache-Status": cache_status,
+            "Docker-Content-Digest": base_digest,
             "Docker-Distribution-API-Version": "registry/2.0",
         },
     )

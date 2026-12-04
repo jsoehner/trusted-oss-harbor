@@ -954,3 +954,148 @@ def test_digest_reports_requested_new_artifacts_and_new_versions(tmp_path) -> No
     assert "[NEW VERSION]  pypi:demo-pkg@1.1.0" in body
     assert "REQ=2 NEW=1+1v" in sms
 
+
+def test_virtual_oci_blob_proxy_homebrew_bottles(tmp_path: Path, monkeypatch) -> None:
+    """Verify /v2/virtual/ghcr-cache/.../blobs/sha256:... pulls, verifies digest, scans, signs, and caches."""
+    import hashlib
+    from app import main as main_mod
+
+    get_settings = main_mod.get_settings
+
+    clean_bottle = b"homebrew-bottle-tar-gz-clean-payload-v1"
+    clean_digest = f"sha256:{hashlib.sha256(clean_bottle).hexdigest()}"
+
+    infected_bottle = b"homebrew-bottle-" + CLAMD_CUSTOM_MALWARE_MARKER
+    infected_digest = f"sha256:{hashlib.sha256(infected_bottle).hexdigest()}"
+
+    tampered_expected = f"sha256:{'a' * 64}"
+    upstream_hits: list[str] = []
+
+    class _MockGHCRHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args) -> None:
+            pass
+
+        def do_GET(self) -> None:
+            if self.path.startswith("/token"):
+                body = json.dumps({"token": "mock-ghcr-token"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+
+            if self.headers.get("Authorization") != "Bearer mock-ghcr-token":
+                port = self.server.server_port
+                self.send_response(401)
+                self.send_header(
+                    "WWW-Authenticate",
+                    f'Bearer realm="http://127.0.0.1:{port}/token",service="ghcr.io",scope="repository:homebrew/core/jq:pull"',
+                )
+                self.end_headers()
+                return
+
+            upstream_hits.append(self.path)
+            blobs = {
+                f"/v2/homebrew/core/jq/blobs/{clean_digest}": clean_bottle,
+                f"/v2/homebrew/core/jq/blobs/{infected_digest}": infected_bottle,
+                f"/v2/homebrew/core/jq/blobs/{tampered_expected}": b"tampered-bytes",
+            }
+            payload = blobs.get(self.path)
+            if payload is None:
+                self.send_response(404)
+                self.end_headers()
+                return
+
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    mock_clamd = _start_mock_clamd()
+    mock_ghcr = ThreadingHTTPServer(("127.0.0.1", 0), _MockGHCRHandler)
+    ghcr_thread = threading.Thread(target=mock_ghcr.serve_forever, daemon=True)
+    ghcr_thread.start()
+
+    try:
+        import shutil
+
+        ghcr_url = f"http://127.0.0.1:{mock_ghcr.server_port}"
+        monkeypatch.setitem(main_mod.OCI_REGISTRY_ALIASES, "ghcr-cache", ghcr_url)
+
+        if shutil.which("gpg") is None:
+            def _fake_ensure_gpg(gnupghome, public_keys_dir, **kwargs):
+                gnupghome.mkdir(parents=True, exist_ok=True)
+                public_keys_dir.mkdir(parents=True, exist_ok=True)
+                pub = public_keys_dir / "trusted-oss-pubkey.asc"
+                pub.write_text("-----BEGIN PGP PUBLIC KEY BLOCK-----\nMOCK\n-----END PGP PUBLIC KEY BLOCK-----\n", encoding="utf-8")
+                return pub
+
+            def _fake_sign_gpg(artifact_path, **kwargs):
+                sig = artifact_path.with_name(f"{artifact_path.name}.asc")
+                sig.write_text("-----BEGIN PGP SIGNATURE-----\nMOCK\n-----END PGP SIGNATURE-----\n", encoding="utf-8")
+                return sig
+
+            monkeypatch.setattr(main_mod, "ensure_gpg_signing_key", _fake_ensure_gpg)
+            monkeypatch.setattr(main_mod, "sign_artifact_detached_gpg", _fake_sign_gpg)
+            monkeypatch.setattr(main_mod, "verify_artifact_signature", lambda f, s, g: f.exists() and s.exists())
+
+        settings = Settings(
+            oss_data_root=tmp_path,
+            clamav_host="127.0.0.1",
+            clamav_port=mock_clamd.server_address[1],
+            cve_scanner_mode="mock",
+            allow_simulated_cvss=True,
+            auto_promote_clean_artifacts=True,
+            bom_generation_enabled=False,
+        )
+        initialize_storage_and_keys(settings)
+        app.state.settings = settings
+        app.dependency_overrides[get_settings] = lambda: settings
+
+        with TestClient(app) as client:
+            # 1. Cache MISS: Bearer auth -> stream -> SHA-256 verify -> ClamAV -> dual-sign -> serve
+            resp = client.get(f"/v2/virtual/ghcr-cache/homebrew/core/jq/blobs/{clean_digest}")
+            assert resp.status_code == 200, resp.text
+            assert resp.content == clean_bottle
+            assert resp.headers["X-Cache-Status"] == "MISS"
+            assert resp.headers["Docker-Content-Digest"] == clean_digest
+            assert resp.headers["Docker-Distribution-API-Version"] == "registry/2.0"
+
+            # 2. Companion GPG & ML-DSA-65 signatures are served and verified
+            asc_resp = client.get(f"/v2/virtual/ghcr-cache/homebrew/core/jq/blobs/{clean_digest}.asc")
+            assert asc_resp.status_code == 200
+            assert "BEGIN PGP SIGNATURE" in asc_resp.text
+
+            pqc_resp = client.get(f"/v2/virtual/ghcr-cache/homebrew/core/jq/blobs/{clean_digest}.mldsa65")
+            assert pqc_resp.status_code == 200
+            assert len(pqc_resp.text.strip()) > 0
+
+            # 3. Cache HIT: served from local signed cache without hitting upstream again
+            hits_before = len(upstream_hits)
+            hit_resp = client.get(f"/v2/virtual/ghcr-cache/homebrew/core/jq/blobs/{clean_digest}")
+            assert hit_resp.status_code == 200
+            assert hit_resp.content == clean_bottle
+            assert hit_resp.headers["X-Cache-Status"] == "HIT"
+            assert len(upstream_hits) == hits_before
+
+            # 4. Malware-infected bottle is blocked fail-closed (HTTP 451)
+            inf_resp = client.get(f"/v2/virtual/ghcr-cache/homebrew/core/jq/blobs/{infected_digest}")
+            assert inf_resp.status_code == 451
+
+            # 5. Upstream digest mismatch is rejected (HTTP 502)
+            bad_resp = client.get(f"/v2/virtual/ghcr-cache/homebrew/core/jq/blobs/{tampered_expected}")
+            assert bad_resp.status_code == 502
+
+            # 6. Invalid digest format -> 400; unknown alias -> 404
+            assert client.get("/v2/virtual/ghcr-cache/homebrew/core/jq/blobs/not-a-digest").status_code == 400
+            assert client.get(f"/v2/virtual/unknown-cache/homebrew/core/jq/blobs/{clean_digest}").status_code == 404
+    finally:
+        app.dependency_overrides.clear()
+        mock_ghcr.shutdown()
+        mock_ghcr.server_close()
+        mock_clamd.shutdown()
+        mock_clamd.server_close()
+
+
