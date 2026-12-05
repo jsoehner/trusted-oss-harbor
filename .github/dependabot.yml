@@ -1,53 +1,79 @@
 version: 2
+multi-ecosystem-groups:
+  all-minor-and-patch:
+    schedule:
+      interval: weekly
+      day: monday
+      time: 06:00
+      timezone: UTC
 updates:
 - package-ecosystem: github-actions
   directory: /
   schedule:
-    interval: weekly
-    day: monday
-  cooldown:
-    default-days: 7
-  commit-message:
-    prefix: ci(deps)
-  open-pull-requests-limit: 5
-  assignees:
-  - jsoehner
-
-- package-ecosystem: pip
-  directory: /gatekeeper
-  schedule:
-    interval: weekly
-    day: monday
-  cooldown:
-    default-days: 7
-  commit-message:
-    prefix: chore(deps)
+    interval: daily
   open-pull-requests-limit: 10
   assignees:
   - jsoehner
-
+  commit-message:
+    prefix: ci(deps)
+  groups:
+    gha-minor-and-patch:
+      patterns:
+      - '*'
+      update-types:
+      - minor
+      - patch
 - package-ecosystem: docker
-  directory: /
+  directories:
+  - /
+  - /containers/chainguard-jre-python
+  - /gatekeeper
   schedule:
     interval: weekly
-    day: monday
-  cooldown:
-    default-days: 7
-  commit-message:
-    prefix: chore(docker)
   open-pull-requests-limit: 5
   assignees:
   - jsoehner
-
-- package-ecosystem: docker
+  commit-message:
+    prefix: chore(docker)
+  groups:
+    docker-updates:
+      patterns:
+      - '*'
+      update-types:
+      - minor
+      - patch
+- package-ecosystem: docker-compose
+  directories:
+  - /
+  - /config/truenas
+  schedule:
+    interval: weekly
+  open-pull-requests-limit: 5
+  assignees:
+  - jsoehner
+  commit-message:
+    prefix: chore(docker)
+  groups:
+    docker-compose-updates:
+      patterns:
+      - '*'
+      update-types:
+      - minor
+      - patch
+- package-ecosystem: pip
   directory: /gatekeeper
-  schedule:
-    interval: weekly
-    day: monday
+  multi-ecosystem-group: all-minor-and-patch
+  open-pull-requests-limit: 10
   cooldown:
-    default-days: 7
-  commit-message:
-    prefix: chore(docker)
-  open-pull-requests-limit: 5
+    default-days: 4
   assignees:
   - jsoehner
+  commit-message:
+    prefix: chore(deps)
+  groups:
+    python-updates:
+      patterns:
+      - '*'
+      update-types:
+      - minor
+      - patch
