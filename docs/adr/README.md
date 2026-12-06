@@ -16,3 +16,4 @@
 | [0012](0012-selectable-signature-verification-modes-and-oci-container-demo.md) | Selectable Signature Verification Modes (`classic` / `pqc` / `both`), Multi-Registry OCI Pull-Through & Signed-Only Container Demo | Accepted | 2026-11-23 |
 | [0013](0013-oci-layer-cbom-risk-posture-and-oras-catalog-reporting.md) | OCI Layer CBOM Risk Posture, X.509 Certificate Auditing, and ORAS/Catalog Reporting | Accepted | 2026-11-26 |
 | [0014](0014-homebrew-macos-pull-through-cache-and-bottle-attestation.md) | Homebrew on macOS Pull-Through Cache, OCI Bottle Quarantine & Dual-Signed Attestations | Accepted | 2026-12-03 |
+| [0015](0015-vvah-local-llm-security-assessment-and-ssrf-rate-limit-hardening.md) | Local-LLM Agentic SAST Assessment (VVAH) & Defense-in-Depth SSRF / Gateway Hardening | Accepted | 2026-12-06 |

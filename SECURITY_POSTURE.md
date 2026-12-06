@@ -32,3 +32,20 @@ A full-lifecycle security assessment of `trusted-oss-harbor` identified **13 sec
 - **Bandit SAST (`-ll`)**: 0 Medium/High findings
 - **Semgrep SAST (`p/security-audit`, `p/owasp-top-ten`, `--severity ERROR`)**: 0 ERROR findings
 - **Dependency Audit (`pip-audit`)**: 0 known vulnerabilities
+
+---
+
+## Follow-Up Agentic SAST Assessment (2026-12-06)
+
+- **Assessment Date**: 2026-12-06
+- **Methodology**: Visa Vulnerability Agentic Harness (`vvaharness 1.6.0`, `S0–S9` detection-only) powered 100% locally via `llama.cpp` (`gemma-4-12b-it-Q6_K`)
+- **Architectural Record**: [SecADR-0015](docs/adr/0015-vvah-local-llm-security-assessment-and-ssrf-rate-limit-hardening.md)
+- **Result**: **0 verified true positives** (`0` SARIF findings, `0` exploit chains; 1 deterministic candidate at `gatekeeper/app/notifications.py:436` adversarially verified as `FALSE_POSITIVE` with 9/10 confidence).
+
+### Defense-in-Depth Hardening Applied
+
+| ID | Area | CWE | Component | Hardening Summary | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| SEC-14 | **SSRF & Redirect Guard** | CWE-918 | `gatekeeper/app/main.py` | Enforced operator-derived upstream host allowlist, non-global IP / DNS rebinding rejection, credential-in-URL rejection, and per-hop HTTP 30x redirect re-validation in `_validate_http_url()` and `_stream_download_to_file()`. | **Fixed** |
+| SEC-15 | **Gateway Rate Limiting** | CWE-770 | `config/nginx/appliance-gateway.conf` | Applied the previously unused `gatekeeper_pull` (`30r/s`, `burst=60`) rate-limit zone across `/maven/`, `/pypi/`, `/v2/`, `/bom/`, `/keys/`, and `/audit/`, and `gatekeeper_admin` (`10r/s`, `burst=5`) to `/oci/` and `/jobs`. | **Fixed** |
+| SEC-16 | **SAST Signal Hygiene** | CWE-79 (FP) | `gatekeeper/app/notifications.py` | Explicitly normalized `safe_hours = html.escape(str(int(hours)))` and removed `+ "".join(ev_rows)` string concatenation in `render_daily_digest_html()`. | **Fixed** |

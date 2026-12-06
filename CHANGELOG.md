@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Wolfi/Chainguard Usrmerge OCI SBOM Component Parsing (`gatekeeper/app/bom_generator.py`)**: Updated `inspect_oci_layers()` to match both `lib/apk/db/installed` and `usr/lib/apk/db/installed`, accumulate APK database entries across all apko layers, and deduplicate by `(name, version)` so Chainguard/Wolfi images report their full OS/JRE component count.
 - **OCI 1.1 Referrers `Content-Type` Header (`gatekeeper/app/main.py`)**: Set `media_type="application/vnd.oci.image.index.v1+json"` on `get_oci_referrers()` responses so `oras discover` v1.4+ populates attached CycloneDX SBOM/CBOM referrers natively without falling back to the OCI 1.0 `sha256-<hex>` tag lookup.
 
+### Security
+- **Local-LLM Agentic SAST (VVAH) Defense-in-Depth Hardening ([SecADR-0015](docs/adr/0015-vvah-local-llm-security-assessment-and-ssrf-rate-limit-hardening.md))**:
+  - Hardened `_validate_http_url()` and `_stream_download_to_file()` in `gatekeeper/app/main.py` with an operator-derived upstream host allowlist, non-global IP / DNS resolution blocking, credential-in-URL rejection, and per-hop HTTP 30x redirect validation (`follow_redirects=False` with manual hop validation) to mitigate SSRF (`CWE-918`).
+  - Applied `limit_req zone=gatekeeper_pull burst=60 nodelay;` to `/keys/`, `/audit/`, `/maven/`, `/pypi/`, `/v2/`, and `/bom/`, and `limit_req zone=gatekeeper_admin burst=5 nodelay;` to `/oci/` and `/jobs` in `config/nginx/appliance-gateway.conf` (`CWE-770`).
+  - Normalized `safe_hours = html.escape(str(int(hours)))` and removed `+ "".join(ev_rows)` string concatenation in `gatekeeper/app/notifications.py`.
+  - Updated `SECURITY_POSTURE.md` with the 2026-12-06 VVAH assessment summary and added regression tests in `gatekeeper/tests/test_security_assessment_fixes.py`.
+
 ## [1.7.0] - 2026-11-23
 
 ### Added

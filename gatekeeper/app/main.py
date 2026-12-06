@@ -3,6 +3,7 @@
 import asyncio
 from contextlib import asynccontextmanager
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -10,10 +11,11 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import socket
 import sys
 import time
 from typing import Annotated, Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import uuid
 
 import httpx
@@ -116,11 +118,90 @@ def _get_provenance_hmac_key(settings: Settings) -> bytes:
     )
 
 
-def _validate_http_url(url: str) -> str:
-    """Ensure an upstream URL strictly uses http or https scheme with a valid host."""
+_DEFAULT_PYPI_CDN_HOSTS = frozenset({"files.pythonhosted.org", "pypi.org"})
+_DEFAULT_MAVEN_CDN_HOSTS = frozenset(
+    {
+        "repo1.maven.org",
+        "repo.maven.apache.org",
+        "maven-central.storage-download.googleapis.com",
+    }
+)
+
+
+def _is_non_global_ip(ip_str: str) -> bool:
+    """Return True if ip_str is a private, loopback, link-local, multicast, or reserved IP."""
+    try:
+        addr = ipaddress.ip_address(ip_str)
+    except ValueError:
+        return False
+    return (
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_multicast
+        or addr.is_reserved
+        or addr.is_unspecified
+    )
+
+
+def _allowed_upstream_hosts(settings: Settings) -> tuple[set[str], set[str]]:
+    """Return (allowed_hosts, configured_hosts) derived from operator Settings."""
+    configured: set[str] = set()
+    raw_urls: list[str] = []
+    for raw in (
+        settings.upstream_maven_url,
+        settings.upstream_pypi_simple_url,
+        settings.upstream_chainguard_url,
+    ):
+        if raw:
+            raw_urls.extend(u.strip() for u in raw.split(",") if u.strip())
+    for raw_url in raw_urls:
+        host = (urlparse(raw_url).hostname or "").lower().rstrip(".")
+        if host:
+            configured.add(host)
+
+    allowed = set(configured)
+    if "pypi.org" in configured:
+        allowed.update(_DEFAULT_PYPI_CDN_HOSTS)
+    if configured & _DEFAULT_MAVEN_CDN_HOSTS:
+        allowed.update(_DEFAULT_MAVEN_CDN_HOSTS)
+    return allowed, configured
+
+
+def _validate_http_url(
+    url: str,
+    *,
+    allowed_hosts: set[str] | None = None,
+    configured_hosts: set[str] | None = None,
+) -> str:
+    """Validate an upstream HTTP(S) URL against SSRF, embedded credentials, and untrusted hosts."""
     parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"Unsupported or invalid upstream URL: {url!r}")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"Credentials in upstream URL are not allowed: {url!r}")
+
+    host = parsed.hostname.lower().rstrip(".")
+    explicit_hosts = configured_hosts or set()
+
+    if allowed_hosts is not None and host not in allowed_hosts:
+        raise ValueError(f"Untrusted upstream host rejected: {host!r}")
+
+    if host not in explicit_hosts:
+        if host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+            raise ValueError(f"Blocked local upstream hostname: {host!r}")
+        if _is_non_global_ip(host):
+            raise ValueError(f"Blocked non-global upstream IP: {host!r}")
+        try:
+            addr_infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+        except OSError:
+            addr_infos = []
+        for info in addr_infos:
+            resolved_ip = info[4][0]
+            if _is_non_global_ip(resolved_ip):
+                raise ValueError(
+                    f"Upstream host {host!r} resolved to non-global IP {resolved_ip!r}"
+                )
     return url
 
 
@@ -129,33 +210,55 @@ async def _stream_download_to_file(
     url: str,
     dest_file: Path,
     max_bytes: int,
+    settings: Settings | None = None,
+    max_redirects: int = 5,
 ) -> bool:
-    """Stream an upstream HTTP(S) response to dest_file, rejecting payloads above max_bytes."""
-    _validate_http_url(url)
-    async with client.stream("GET", url) as resp:
-        if resp.status_code != 200:
-            return False
-        content_len = resp.headers.get("content-length")
-        if content_len and content_len.isdigit() and int(content_len) > max_bytes:
-            raise HTTPException(
-                status_code=413,
-                detail=f"Upstream artifact exceeds maximum allowed size ({max_bytes} bytes)",
-            )
-        written = 0
-        try:
-            with dest_file.open("wb") as fh:
-                async for chunk in resp.aiter_bytes(chunk_size=65536):
-                    written += len(chunk)
-                    if written > max_bytes:
-                        raise HTTPException(
-                            status_code=413,
-                            detail=f"Upstream artifact exceeds maximum allowed size ({max_bytes} bytes)",
-                        )
-                    fh.write(chunk)
-        except Exception:
-            dest_file.unlink(missing_ok=True)
-            raise
-        return True
+    """Stream an upstream HTTP(S) response to dest_file with SSRF/redirect validation and size cap."""
+    allowed_hosts: set[str] | None = None
+    configured_hosts: set[str] | None = None
+    if settings is not None:
+        allowed_hosts, configured_hosts = _allowed_upstream_hosts(settings)
+
+    current_url = _validate_http_url(
+        url, allowed_hosts=allowed_hosts, configured_hosts=configured_hosts
+    )
+    for _ in range(max_redirects + 1):
+        async with client.stream("GET", current_url, follow_redirects=False) as resp:
+            if resp.status_code in {301, 302, 303, 307, 308}:
+                location = resp.headers.get("location")
+                if not location:
+                    return False
+                next_url = urljoin(current_url, location)
+                current_url = _validate_http_url(
+                    next_url,
+                    allowed_hosts=allowed_hosts,
+                    configured_hosts=configured_hosts,
+                )
+                continue
+            if resp.status_code != 200:
+                return False
+            content_len = resp.headers.get("content-length")
+            if content_len and content_len.isdigit() and int(content_len) > max_bytes:
+                raise HTTPException(
+                    status_code=413,
+                    detail=f"Upstream artifact exceeds maximum allowed size ({max_bytes} bytes)",
+                )
+            written = 0
+            try:
+                with dest_file.open("wb") as fh:
+                    async for chunk in resp.aiter_bytes(chunk_size=65536):
+                        written += len(chunk)
+                        if written > max_bytes:
+                            raise HTTPException(
+                                status_code=413,
+                                detail=f"Upstream artifact exceeds maximum allowed size ({max_bytes} bytes)",
+                            )
+                        fh.write(chunk)
+            except Exception:
+                dest_file.unlink(missing_ok=True)
+                raise
+            return True
+    raise ValueError(f"Too many redirects while fetching upstream URL: {url!r}")
 
 
 def initialize_storage_and_keys(settings: Settings) -> Path:
@@ -1046,12 +1149,16 @@ async def ensure_maven_artifact_cached(
         )
         staged_file.parent.mkdir(parents=True, exist_ok=True)
         downloaded = False
-        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+        async with httpx.AsyncClient(follow_redirects=False, timeout=60.0) as client:
             for base_url in upstream_urls:
                 candidate_url = f"{base_url.rstrip('/')}/{base_rel_path}"
                 try:
                     if await _stream_download_to_file(
-                        client, candidate_url, staged_file, settings.max_artifact_bytes
+                        client,
+                        candidate_url,
+                        staged_file,
+                        settings.max_artifact_bytes,
+                        settings=settings,
                     ):
                         downloaded = True
                         break
@@ -1128,11 +1235,15 @@ async def ensure_pypi_artifact_cached(
         )
         staged_file.parent.mkdir(parents=True, exist_ok=True)
         downloaded = False
-        async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
+        async with httpx.AsyncClient(follow_redirects=False, timeout=60.0) as client:
             for candidate_url in candidate_urls:
                 try:
                     if await _stream_download_to_file(
-                        client, candidate_url, staged_file, settings.max_artifact_bytes
+                        client,
+                        candidate_url,
+                        staged_file,
+                        settings.max_artifact_bytes,
+                        settings=settings,
                     ):
                         downloaded = True
                         break

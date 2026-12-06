@@ -15,7 +15,14 @@ from fastapi.testclient import TestClient
 from app.bom_generator import resolve_purl_to_bom_file
 from app.config import Settings
 from app.discovery import parse_pom_xml
-from app.main import _execute_catalog_warmup, app, initialize_storage_and_keys
+from app.main import (
+    _allowed_upstream_hosts,
+    _execute_catalog_warmup,
+    _stream_download_to_file,
+    _validate_http_url,
+    app,
+    initialize_storage_and_keys,
+)
 from app.remediation import update_latest_tag
 from app.scanner import evaluate_artifact_security, inspect_archive_safety
 
@@ -432,5 +439,82 @@ def test_advisories_http_endpoints_json_rss_and_dashboard(tmp_path: Path) -> Non
     assert html_resp.status_code == 200
     assert "CVE-2026-9999" in html_resp.text
     assert "2.32.4" in html_resp.text
+
+
+def test_validate_http_url_blocks_ssrf_and_untrusted_hosts(tmp_path: Path) -> None:
+    settings = Settings(OSS_DATA_ROOT=tmp_path)
+    allowed, configured = _allowed_upstream_hosts(settings)
+
+    # Configured upstreams and PyPI CDN companion are allowed
+    assert _validate_http_url(
+        "https://pypi.org/simple/requests/",
+        allowed_hosts=allowed,
+        configured_hosts=configured,
+    ).startswith("https://pypi.org")
+    assert _validate_http_url(
+        "https://files.pythonhosted.org/packages/demo.whl",
+        allowed_hosts=allowed,
+        configured_hosts=configured,
+    ).startswith("https://files.pythonhosted.org")
+
+    # Metadata IP, loopback, RFC1918, untrusted domain, embedded creds, and file:// are rejected
+    for bad_url in (
+        "http://169.254.169.254/latest/meta-data/",
+        "http://127.0.0.1:8000/catalog/backfill-boms",
+        "http://10.0.0.1/secret",
+        "http://localhost/admin",
+        "https://evil.example/pkg.whl",
+        "https://user:pass@pypi.org/simple/requests/",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(ValueError):
+            _validate_http_url(
+                bad_url, allowed_hosts=allowed, configured_hosts=configured
+            )
+
+
+@pytest.mark.asyncio
+async def test_stream_download_blocks_ssrf_redirect(tmp_path: Path) -> None:
+    import httpx
+
+    settings = Settings(
+        OSS_DATA_ROOT=tmp_path,
+        UPSTREAM_PYPI_SIMPLE_URL="https://pypi.org/simple",
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.host == "pypi.org":
+            return httpx.Response(
+                302,
+                headers={"Location": "http://169.254.169.254/latest/meta-data/"},
+            )
+        return httpx.Response(200, content=b"should-not-be-reached")
+
+    transport = httpx.MockTransport(handler)
+    dest = tmp_path / "pkg.whl"
+    async with httpx.AsyncClient(transport=transport) as client:
+        with pytest.raises(ValueError, match="Untrusted upstream host"):
+            await _stream_download_to_file(
+                client,
+                "https://pypi.org/simple/demo/demo-1.0.whl",
+                dest,
+                max_bytes=1024,
+                settings=settings,
+            )
+    assert not dest.exists()
+
+
+def test_nginx_gateway_applies_pull_and_admin_rate_limits() -> None:
+    conf = (
+        Path(__file__).resolve().parents[2]
+        / "config"
+        / "nginx"
+        / "appliance-gateway.conf"
+    ).read_text(encoding="utf-8")
+    assert "limit_req zone=gatekeeper_pull" in conf
+    assert "limit_req zone=gatekeeper_admin" in conf
+    assert conf.count("limit_req zone=gatekeeper_pull") >= 8
+    assert conf.count("limit_req zone=gatekeeper_admin") >= 4
+
 
 

@@ -416,6 +416,7 @@ def render_daily_digest_html(
             + "</table></div>"
         )
 
+    safe_hours = html.escape(str(int(hours)))
     if activity_events:
         ev_rows: list[str] = []
         for idx, ev in enumerate(activity_events[:20]):
@@ -431,17 +432,18 @@ def render_daily_digest_html(
                 f'<td style="padding:8px 12px;border-bottom:1px solid #e2e8f0;font-size:12px;color:#1e293b;">{html.escape(target)} {details}</td>'
                 f"</tr>"
             )
+        rows_markup = "".join(ev_rows)
         sections_html.append(
-            '<div style="margin-top:16px;">'
-            f'<div style="font-size:12px;font-weight:700;letter-spacing:0.8px;text-transform:uppercase;color:#475569;margin-bottom:8px;">Recent Activity (Last {hours}h)</div>'
-            '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;border-collapse:separate;">'
-            + "".join(ev_rows)
-            + "</table></div>"
+            f'<div style="margin-top:16px;">'
+            f'<div style="font-size:12px;font-weight:700;letter-spacing:0.8px;text-transform:uppercase;color:#475569;margin-bottom:8px;">Recent Activity (Last {safe_hours}h)</div>'
+            f'<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;border-collapse:separate;">'
+            f"{rows_markup}"
+            f"</table></div>"
         )
     else:
         sections_html.append(
             '<div style="margin-top:16px;padding:12px 14px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;font-size:13px;color:#475569;">'
-            f"No scheduled or engine events recorded in the last {hours}h."
+            f"No scheduled or engine events recorded in the last {safe_hours}h."
             "</div>"
         )
 
