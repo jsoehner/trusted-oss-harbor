@@ -1365,6 +1365,27 @@ async def ensure_oci_manifest_cached(
         return base_file, "MISS"
 
 
+def _get_oci_blob_semaphore(app_instance: FastAPI, settings: Settings) -> asyncio.Semaphore:
+    """Return a bounded asyncio.Semaphore capping concurrent cold-miss OCI blob scans."""
+    limit = max(1, int(settings.max_concurrent_oci_blob_scans))
+    sem = getattr(app_instance.state, "oci_blob_semaphore", None)
+    sem_limit = getattr(app_instance.state, "oci_blob_semaphore_limit", None)
+    if sem is None or sem_limit != limit:
+        sem = asyncio.Semaphore(limit)
+        app_instance.state.oci_blob_semaphore = sem
+        app_instance.state.oci_blob_semaphore_limit = limit
+    return sem
+
+
+def _get_oci_blob_tasks(app_instance: FastAPI) -> dict[str, asyncio.Task[Path]]:
+    """Return the in-flight single-flight OCI blob warming task map."""
+    tasks = getattr(app_instance.state, "oci_blob_tasks", None)
+    if tasks is None:
+        tasks = {}
+        app_instance.state.oci_blob_tasks = tasks
+    return tasks
+
+
 async def ensure_oci_blob_cached(
     repo_path: str,
     base_digest: str,
@@ -1373,7 +1394,12 @@ async def ensure_oci_blob_cached(
     cache_namespace: str = "chainguard-cache",
     app_instance: FastAPI | None = None,
 ) -> tuple[Path, str]:
-    """Ensure an OCI blob (e.g. Homebrew bottle or image layer) is cached, scanned, and signed."""
+    """Ensure an OCI blob (e.g. Homebrew bottle or image layer) is cached, scanned, and signed.
+
+    Uses a bounded scan semaphore and single-flight background warming with HTTP 429
+    Retry-After backpressure so parallel containerd/Docker pulls never hit client
+    ResponseHeaderTimeout on cold cache misses.
+    """
     if not _OCI_SHA256_DIGEST_RE.match(base_digest):
         raise HTTPException(status_code=400, detail=f"Invalid OCI blob digest: {base_digest}")
 
@@ -1392,31 +1418,98 @@ async def ensure_oci_blob_cached(
     if not settings.auto_promote_clean_artifacts:
         raise HTTPException(status_code=404, detail="Cached OCI blob not found")
 
-    lock = _get_artifact_lock(app_instance or app, f"oci-blob:{cache_namespace}:{rel_blob_path}")
-    async with lock:
+    target_app = app_instance or app
+    retry_after = max(1, int(settings.oci_blob_retry_after_seconds))
+    sync_wait = max(0.05, float(settings.oci_blob_sync_wait_seconds))
+    sem = _get_oci_blob_semaphore(target_app, settings)
+    tasks = _get_oci_blob_tasks(target_app)
+    task_key = f"{cache_namespace}:{rel_blob_path}"
+
+    existing_task = tasks.get(task_key)
+    if existing_task is not None:
+        if not existing_task.done():
+            raise HTTPException(
+                status_code=429,
+                detail="OCI blob scan in progress; retry shortly",
+                headers={
+                    "Retry-After": str(retry_after),
+                    "X-Cache-Status": "WARMING",
+                },
+            )
+        tasks.pop(task_key, None)
+        exc = existing_task.exception()
+        if exc is not None:
+            raise exc
         if base_file.exists():
             return base_file, "HIT"
 
-        staged_file = resolve_safe_relative_path(
-            settings.quarantine_dir, f"oci/{cache_namespace}/{rel_blob_path}"
+    async def _run_blob_pipeline() -> Path:
+        async with sem:
+            if base_file.exists():
+                return base_file
+            staged_file = resolve_safe_relative_path(
+                settings.quarantine_dir, f"oci/{cache_namespace}/{rel_blob_path}"
+            )
+            await fetch_upstream_oci_blob(
+                upstream_base_url=upstream_base_url or settings.upstream_chainguard_url,
+                repo_path=repo_path,
+                digest=base_digest,
+                staged_file=staged_file,
+                max_bytes=settings.max_artifact_bytes,
+            )
+            await quarantine_scan_sign_and_promote(
+                staged_file=staged_file,
+                dest_file=base_file,
+                ecosystem="oci-harbor",
+                artifact_rel_path=f"{cache_namespace}/{rel_blob_path}",
+                settings=settings,
+            )
+            _record_artifact_requested(settings, "oci", rel_blob_path, "MISS")
+            return base_file
+
+    queue_saturated = sem.locked()
+    task = asyncio.create_task(_run_blob_pipeline())
+    tasks[task_key] = task
+
+    if queue_saturated:
+        logger.info(
+            "[CACHE] BACKPRESSURE ecosystem=oci-blob namespace=%s artifact=%s status=QUEUED retry_after=%ds",
+            cache_namespace,
+            rel_blob_path,
+            retry_after,
         )
-        await fetch_upstream_oci_blob(
-            upstream_base_url=upstream_base_url or settings.upstream_chainguard_url,
-            repo_path=repo_path,
-            digest=base_digest,
-            staged_file=staged_file,
-            max_bytes=settings.max_artifact_bytes,
+        raise HTTPException(
+            status_code=429,
+            detail="OCI blob scan queue busy; queued in background, retry shortly",
+            headers={
+                "Retry-After": str(retry_after),
+                "X-Cache-Status": "QUEUED",
+            },
         )
 
-        await quarantine_scan_sign_and_promote(
-            staged_file=staged_file,
-            dest_file=base_file,
-            ecosystem="oci-harbor",
-            artifact_rel_path=f"{cache_namespace}/{rel_blob_path}",
-            settings=settings,
+    try:
+        await asyncio.wait_for(asyncio.shield(task), timeout=sync_wait)
+    except asyncio.TimeoutError:
+        logger.info(
+            "[CACHE] BACKPRESSURE ecosystem=oci-blob namespace=%s artifact=%s status=WARMING retry_after=%ds",
+            cache_namespace,
+            rel_blob_path,
+            retry_after,
         )
-        _record_artifact_requested(settings, "oci", rel_blob_path, "MISS")
-        return base_file, "MISS"
+        raise HTTPException(
+            status_code=429,
+            detail="OCI blob scan still in progress; retry shortly",
+            headers={
+                "Retry-After": str(retry_after),
+                "X-Cache-Status": "WARMING",
+            },
+        ) from None
+    except Exception:
+        tasks.pop(task_key, None)
+        raise
+
+    tasks.pop(task_key, None)
+    return base_file, "MISS"
 
 
 @app.api_route("/healthz", methods=["GET", "HEAD"])

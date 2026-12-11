@@ -212,3 +212,59 @@ def test_virtual_oci_blob_fails_closed_on_digest_mismatch(tmp_path: Path, monkey
             / expected_digest
         )
         assert not cached_blob.exists()
+
+
+def test_virtual_oci_blob_returns_429_retry_after_on_slow_scan_then_serves_hit(
+    tmp_path: Path, monkeypatch
+):
+    import asyncio
+    import time
+    from app.scanner import ScanVerdict
+
+    settings = _configure_app(tmp_path)
+    settings.oci_blob_sync_wait_seconds = 0.08
+    settings.oci_blob_retry_after_seconds = 3
+    settings.max_concurrent_oci_blob_scans = 1
+
+    payload = b"large-oci-layer-tar-gz-slow-scan-bytes"
+    valid_digest = f"sha256:{hashlib.sha256(payload).hexdigest()}"
+
+    async def slow_fetch_blob(
+        upstream_base_url: str,
+        repo_path: str,
+        digest: str,
+        staged_file: Path,
+        max_bytes: int = 0,
+    ) -> None:
+        await asyncio.sleep(0.25)
+        staged_file.parent.mkdir(parents=True, exist_ok=True)
+        staged_file.write_bytes(payload)
+
+    async def fake_scan(*args, **kwargs):
+        return ScanVerdict(
+            passed=True,
+            clamav_status="CLEAN",
+            cve_status="CLEAN",
+            max_cvss=0.0,
+            reason="OK",
+        )
+
+    monkeypatch.setattr("app.main.fetch_upstream_oci_blob", slow_fetch_blob)
+    monkeypatch.setattr("app.main.evaluate_artifact_security", fake_scan)
+
+    with TestClient(app) as client:
+        # First pull exceeds sync wait -> returns 429 Retry-After while warming in background
+        r1 = client.get(f"/v2/virtual/docker-cache/nginx/blobs/{valid_digest}")
+        assert r1.status_code == 429
+        assert r1.headers["retry-after"] == "3"
+        assert r1.headers["x-cache-status"] == "WARMING"
+
+        # Retry after background scan finishes -> instant 200 OK HIT
+        for _ in range(20):
+            time.sleep(0.05)
+            r2 = client.get(f"/v2/virtual/docker-cache/library/nginx/blobs/{valid_digest}")
+            if r2.status_code == 200:
+                break
+        assert r2.status_code == 200
+        assert r2.content == payload
+        assert r2.headers["x-cache-status"] == "HIT"

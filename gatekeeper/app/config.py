@@ -80,6 +80,15 @@ class Settings(BaseSettings):
         default=120 * 1024 * 1024, alias="OCI_BOM_MAX_LAYER_BYTES"
     )
     oci_bom_max_layers: int = Field(default=16, alias="OCI_BOM_MAX_LAYERS")
+    max_concurrent_oci_blob_scans: int = Field(
+        default=2, alias="MAX_CONCURRENT_OCI_BLOB_SCANS"
+    )
+    oci_blob_sync_wait_seconds: float = Field(
+        default=15.0, alias="OCI_BLOB_SYNC_WAIT_SECONDS"
+    )
+    oci_blob_retry_after_seconds: int = Field(
+        default=5, alias="OCI_BLOB_RETRY_AFTER_SECONDS"
+    )
     oci_bom_target_os: str = Field(default="linux", alias="OCI_BOM_TARGET_OS")
     oci_bom_target_arch: str = Field(default="amd64", alias="OCI_BOM_TARGET_ARCH")
     virtual_repo_enabled: bool = Field(default=True, alias="VIRTUAL_REPO_ENABLED")
