@@ -101,6 +101,35 @@ OCI_ACCEPT_HEADER = (
 )
 
 
+def _normalize_oci_repo_path(registry_alias: str, repo_path: str) -> str:
+    """Normalize Docker Hub official short names (e.g., nginx -> library/nginx) under docker-cache."""
+    cleaned = repo_path.strip("/")
+    if registry_alias == "docker-cache" and cleaned and "/" not in cleaned:
+        return f"library/{cleaned}"
+    return cleaned
+
+
+def _detect_oci_manifest_media_type(manifest_file: Path, reference: str) -> str:
+    """Return the exact mediaType declared inside a cached OCI/Docker manifest or companion artifact."""
+    if reference.endswith((".asc", ".mldsa65", ".sha256", ".sha384", ".sha512")):
+        return "text/plain; charset=utf-8"
+    if reference.endswith((".sbom.cdx.json", ".cbom.cdx.json")):
+        return "application/vnd.cyclonedx+json"
+    try:
+        doc = json.loads(manifest_file.read_text(encoding="utf-8"))
+        if isinstance(doc, dict):
+            declared = doc.get("mediaType")
+            if isinstance(declared, str) and declared.strip():
+                return declared.strip()
+            if isinstance(doc.get("manifests"), list):
+                return "application/vnd.oci.image.index.v1+json"
+            if isinstance(doc.get("layers"), list):
+                return "application/vnd.oci.image.manifest.v1+json"
+    except Exception:
+        pass
+    return "application/vnd.oci.image.index.v1+json"
+
+
 def get_settings(request: Request) -> Settings:
     """Retrieve application settings from app.state or instantiate default Settings."""
     settings = getattr(request.app.state, "settings", None)
@@ -1476,9 +1505,7 @@ async def get_chainguard_cached_manifest(
     digest_val = (
         sha256_file.read_text(encoding="utf-8").strip() if sha256_file.exists() else ""
     )
-    media_type = "application/vnd.oci.image.index.v1+json"
-    if reference.endswith((".asc", ".mldsa65", ".sha256", ".sha384", ".sha512")):
-        media_type = "text/plain; charset=utf-8"
+    media_type = _detect_oci_manifest_media_type(requested_file, reference)
 
     return FileResponse(
         requested_file,
@@ -1507,12 +1534,13 @@ async def get_virtual_oci_manifest(
             detail=f"Unknown virtual OCI registry alias: {registry_alias}",
         )
 
+    normalized_repo_path = _normalize_oci_repo_path(registry_alias, repo_path)
     cache_root = (
         settings.harbor_oci_cache_dir
         if registry_alias == "chainguard-cache"
         else settings.oss_data_root / "harbor" / "registry" / registry_alias
     )
-    rel_requested = f"{repo_path}/manifests/{reference}"
+    rel_requested = f"{normalized_repo_path}/manifests/{reference}"
     try:
         requested_file = resolve_safe_relative_path(cache_root, rel_requested)
     except ValueError as exc:
@@ -1537,7 +1565,7 @@ async def get_virtual_oci_manifest(
             break
 
     base_file, cache_status = await ensure_oci_manifest_cached(
-        repo_path=repo_path,
+        repo_path=normalized_repo_path,
         base_ref=base_ref,
         settings=settings,
         upstream_base_url=settings.upstream_chainguard_url if registry_alias == "chainguard-cache" else upstream_base,
@@ -1566,9 +1594,7 @@ async def get_virtual_oci_manifest(
     digest_val = (
         sha256_file.read_text(encoding="utf-8").strip() if sha256_file.exists() else ""
     )
-    media_type = "application/vnd.oci.image.index.v1+json"
-    if reference.endswith((".asc", ".mldsa65", ".sha256", ".sha384", ".sha512")):
-        media_type = "text/plain; charset=utf-8"
+    media_type = _detect_oci_manifest_media_type(requested_file, reference)
 
     return FileResponse(
         requested_file,
@@ -1589,7 +1615,7 @@ async def get_virtual_oci_blob(
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> FileResponse:
-    """Virtual OCI Blob Proxy: pull on miss (e.g. Homebrew bottles on ghcr.io), scan, sign, and serve."""
+    """Virtual OCI Blob Proxy: pull on miss (container layers & Homebrew bottles), scan, sign, and serve."""
     upstream_base = OCI_REGISTRY_ALIASES.get(registry_alias)
     if not upstream_base:
         raise HTTPException(
@@ -1597,6 +1623,7 @@ async def get_virtual_oci_blob(
             detail=f"Unknown virtual OCI registry alias: {registry_alias}",
         )
 
+    normalized_repo_path = _normalize_oci_repo_path(registry_alias, repo_path)
     cache_root = (
         settings.harbor_oci_cache_dir
         if registry_alias == "chainguard-cache"
@@ -1624,7 +1651,7 @@ async def get_virtual_oci_blob(
     if not _OCI_SHA256_DIGEST_RE.match(base_digest):
         raise HTTPException(status_code=400, detail=f"Invalid OCI blob digest: {base_digest}")
 
-    rel_requested = f"{repo_path}/blobs/{digest}"
+    rel_requested = f"{normalized_repo_path}/blobs/{digest}"
     try:
         requested_file = resolve_safe_relative_path(cache_root, rel_requested)
     except ValueError as exc:
@@ -1632,7 +1659,7 @@ async def get_virtual_oci_blob(
 
     # Serve attached OCI 1.1 Referrers CycloneDX CBOM/SBOM blobs before upstream pull-through.
     if digest == base_digest:
-        manifests_dir = _resolve_oci_manifests_dir(settings, registry_alias, repo_path)
+        manifests_dir = _resolve_oci_manifests_dir(settings, registry_alias, normalized_repo_path)
         target_hex = base_digest.split(":", 1)[1]
         if manifests_dir.is_dir():
             for bom_file in manifests_dir.iterdir():
@@ -1651,7 +1678,7 @@ async def get_virtual_oci_blob(
                     )
 
     base_file, cache_status = await ensure_oci_blob_cached(
-        repo_path=repo_path,
+        repo_path=normalized_repo_path,
         base_digest=base_digest,
         settings=settings,
         upstream_base_url=settings.upstream_chainguard_url if registry_alias == "chainguard-cache" else upstream_base,
