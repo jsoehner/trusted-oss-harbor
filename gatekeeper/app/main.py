@@ -1069,7 +1069,9 @@ async def _fetch_oci_bearer_token(
         token_url = f"{base}/token"
         token_params["scope"] = f"repository:{repo_path}:pull"
 
-    _validate_http_url(token_url)
+    base_host = (urlparse(base).hostname or "").lower().rstrip(".")
+    configured = {base_host} if base_host else set()
+    _validate_http_url(token_url, configured_hosts=configured)
     token_resp = await client.get(token_url, params=token_params)
     if token_resp.status_code == 200:
         token_json = token_resp.json()
@@ -1090,7 +1092,9 @@ async def fetch_upstream_oci_blob(
 
     base = upstream_base_url.rstrip("/")
     blob_url = f"{base}/v2/{repo_path}/blobs/{digest}"
-    _validate_http_url(blob_url)
+    base_host = (urlparse(base).hostname or "").lower().rstrip(".")
+    configured = {base_host} if base_host else set()
+    _validate_http_url(blob_url, configured_hosts=configured)
     staged_file.parent.mkdir(parents=True, exist_ok=True)
 
     async def _stream_once(client: httpx.AsyncClient, headers: dict[str, str]) -> tuple[int, str]:
