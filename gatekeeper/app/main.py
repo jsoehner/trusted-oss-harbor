@@ -1424,7 +1424,8 @@ async def ensure_oci_blob_cached(
 
     target_app = app_instance or app
     retry_after = max(1, int(settings.oci_blob_retry_after_seconds))
-    sync_wait = max(0.05, float(settings.oci_blob_sync_wait_seconds))
+    sync_wait = float(settings.oci_blob_sync_wait_seconds)
+    use_429_backpressure = sync_wait > 0
     sem = _get_oci_blob_semaphore(target_app, settings)
     tasks = _get_oci_blob_tasks(target_app)
     task_key = f"{cache_namespace}:{rel_blob_path}"
@@ -1432,14 +1433,17 @@ async def ensure_oci_blob_cached(
     existing_task = tasks.get(task_key)
     if existing_task is not None:
         if not existing_task.done():
-            raise HTTPException(
-                status_code=429,
-                detail="OCI blob scan in progress; retry shortly",
-                headers={
-                    "Retry-After": str(retry_after),
-                    "X-Cache-Status": "WARMING",
-                },
-            )
+            if use_429_backpressure:
+                raise HTTPException(
+                    status_code=429,
+                    detail="OCI blob scan in progress; retry shortly",
+                    headers={
+                        "Retry-After": str(retry_after),
+                        "X-Cache-Status": "WARMING",
+                    },
+                )
+            await asyncio.shield(existing_task)
+            return base_file, "HIT"
         tasks.pop(task_key, None)
         exc = existing_task.exception()
         if exc is not None:
@@ -1475,7 +1479,7 @@ async def ensure_oci_blob_cached(
     task = asyncio.create_task(_run_blob_pipeline())
     tasks[task_key] = task
 
-    if queue_saturated:
+    if use_429_backpressure and queue_saturated:
         logger.info(
             "[CACHE] BACKPRESSURE ecosystem=oci-blob namespace=%s artifact=%s status=QUEUED retry_after=%ds",
             cache_namespace,
@@ -1492,7 +1496,10 @@ async def ensure_oci_blob_cached(
         )
 
     try:
-        await asyncio.wait_for(asyncio.shield(task), timeout=sync_wait)
+        if use_429_backpressure:
+            await asyncio.wait_for(asyncio.shield(task), timeout=sync_wait)
+        else:
+            await asyncio.shield(task)
     except asyncio.TimeoutError:
         logger.info(
             "[CACHE] BACKPRESSURE ecosystem=oci-blob namespace=%s artifact=%s status=WARMING retry_after=%ds",

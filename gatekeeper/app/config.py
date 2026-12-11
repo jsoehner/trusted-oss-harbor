@@ -84,7 +84,7 @@ class Settings(BaseSettings):
         default=2, alias="MAX_CONCURRENT_OCI_BLOB_SCANS"
     )
     oci_blob_sync_wait_seconds: float = Field(
-        default=15.0, alias="OCI_BLOB_SYNC_WAIT_SECONDS"
+        default=0.0, alias="OCI_BLOB_SYNC_WAIT_SECONDS"
     )
     oci_blob_retry_after_seconds: int = Field(
         default=5, alias="OCI_BLOB_RETRY_AFTER_SECONDS"
