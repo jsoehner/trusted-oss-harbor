@@ -375,7 +375,11 @@ async def _hourly_cve_rescan_loop(app: FastAPI) -> None:
     while True:
         await asyncio.sleep(interval)
         try:
-            summary = await remediate_vulnerable_components(settings=settings, app_instance=app)
+            summary = await remediate_vulnerable_components(
+                settings=settings,
+                app_instance=app,
+                defer_missing_reports=settings.idle_scan_report_backfill_enabled,
+            )
             logger.info(
                 "[CACHE] HOURLY_CVE_RESCAN scanned=%d quarantined=%d upgraded=%d drift_updated=%d clamav_rescanned=%d",
                 summary["scanned"],
@@ -518,7 +522,86 @@ async def handle_engine_job(
             deep_oci=bool(payload.get("deep_oci", True)),
             ecosystems=_parse_ecosystem_filter(payload.get("ecosystem")),
         )
+    if job_type == "backfill_scan_reports":
+        return await backfill_missing_scan_reports(
+            settings=settings,
+            app_instance=app_instance,
+            ecosystems=_parse_ecosystem_filter(payload.get("ecosystem")),
+            limit=int(payload.get("limit") or settings.idle_backfill_batch_size),
+            item_delay_seconds=float(
+                payload.get("item_delay_seconds")
+                if payload.get("item_delay_seconds") is not None
+                else settings.idle_backfill_item_delay_seconds
+            ),
+            respect_idle=bool(payload.get("respect_idle", False)),
+        )
     raise ValueError(f"Unsupported engine job_type: {job_type}")
+
+
+_IDLE_TRAFFIC_PREFIXES = ("/v2/", "/pypi/", "/maven/", "/homebrew/")
+
+
+def is_gateway_idle(app_instance: FastAPI, quiet_seconds: float) -> bool:
+    """Return True when no live pull-through requests are in flight and traffic has been quiet."""
+    active = int(getattr(app_instance.state, "active_pull_requests", 0) or 0)
+    if active > 0:
+        return False
+    last_ts = float(getattr(app_instance.state, "last_pull_traffic_ts", 0.0) or 0.0)
+    if last_ts <= 0.0:
+        return True
+    return (time.monotonic() - last_ts) >= max(0.0, float(quiet_seconds))
+
+
+async def _idle_scan_report_backfill_loop(app_instance: FastAPI) -> None:
+    """Low-priority background loop that retroactively generates missing vex-scan-report sidecars during idle windows."""
+    settings = get_settings_from_app(app_instance)
+    poll_seconds = max(5.0, float(settings.idle_backfill_poll_seconds))
+
+    # Brief startup grace period so initial readiness probes complete first
+    await asyncio.sleep(min(15.0, poll_seconds))
+
+    while True:
+        try:
+            if (
+                settings.scan_report_enabled
+                and settings.idle_scan_report_backfill_enabled
+                and is_gateway_idle(app_instance, settings.idle_backfill_quiet_seconds)
+            ):
+                summary = await backfill_missing_scan_reports(
+                    settings=settings,
+                    app_instance=app_instance,
+                    limit=max(1, int(settings.idle_backfill_batch_size)),
+                    item_delay_seconds=max(0.0, float(settings.idle_backfill_item_delay_seconds)),
+                    respect_idle=True,
+                )
+                if summary.get("created", 0) > 0 or summary.get("quarantined", 0) > 0:
+                    logger.info(
+                        "[CACHE] IDLE_SCAN_REPORT_BACKFILL created=%d quarantined=%d remaining=%d yielded=%s",
+                        summary["created"],
+                        summary["quarantined"],
+                        summary["remaining_missing"],
+                        summary["yielded_for_traffic"],
+                    )
+                    append_activity_event(
+                        settings.activity_log_path,
+                        source="scheduler",
+                        event="IDLE_SCAN_REPORT_BACKFILL",
+                        ecosystem="all",
+                        details=(
+                            f"created={summary['created']} quarantined={summary['quarantined']} "
+                            f"remaining={summary['remaining_missing']} "
+                            f"yielded={summary['yielded_for_traffic']}"
+                        ),
+                    )
+                if summary.get("remaining_missing", 0) == 0:
+                    # All cached artifacts have scan reports; check infrequently
+                    await asyncio.sleep(max(300.0, poll_seconds))
+                    continue
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("[CACHE] IDLE_SCAN_REPORT_BACKFILL failed: %s", exc)
+        await asyncio.sleep(poll_seconds)
 
 
 @asynccontextmanager
@@ -529,11 +612,14 @@ async def lifespan(app: FastAPI):
     bus = get_job_bus(app, settings)
     stop_event = asyncio.Event()
     rescan_task: asyncio.Task[Any] | None = None
+    backfill_task: asyncio.Task[Any] | None = None
     worker_task: asyncio.Task[Any] | None = None
     digest_task: asyncio.Task[Any] | None = None
     if settings.gatekeeper_role != "frontend":
         if settings.cve_rescan_interval_seconds > 0:
             rescan_task = asyncio.create_task(_hourly_cve_rescan_loop(app))
+        if settings.scan_report_enabled and settings.idle_scan_report_backfill_enabled:
+            backfill_task = asyncio.create_task(_idle_scan_report_backfill_loop(app))
         if os.getenv("DIGEST_ENABLED", "false").lower() in {"1", "true", "yes"}:
             from app.notifications import run_daily_digest_loop
 
@@ -557,7 +643,7 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         stop_event.set()
-        for task in (rescan_task, digest_task, worker_task):
+        for task in (rescan_task, backfill_task, digest_task, worker_task):
             if task is not None:
                 task.cancel()
                 try:
@@ -580,6 +666,25 @@ app = FastAPI(
     version=APP_VERSION,
     lifespan=lifespan,
 )
+
+
+@app.middleware("http")
+async def _track_pull_traffic_middleware(request: Request, call_next):
+    """Track active registry/package pull-through traffic so idle backfill yields immediately."""
+    path = request.url.path or ""
+    is_pull = path.startswith(_IDLE_TRAFFIC_PREFIXES)
+    if is_pull:
+        request.app.state.active_pull_requests = (
+            int(getattr(request.app.state, "active_pull_requests", 0) or 0) + 1
+        )
+        request.app.state.last_pull_traffic_ts = time.monotonic()
+    try:
+        return await call_next(request)
+    finally:
+        if is_pull:
+            cur = int(getattr(request.app.state, "active_pull_requests", 1) or 1)
+            request.app.state.active_pull_requests = max(0, cur - 1)
+            request.app.state.last_pull_traffic_ts = time.monotonic()
 
 
 class DiscoverRequest(BaseModel):
@@ -2548,6 +2653,7 @@ async def get_catalog_vulnerabilities(
                             cve_status, max_cvss, settings.cvss_fail_threshold
                         ),
                         "crypto_posture": crypto_posture,
+                        "has_scan_report": path.with_name(f"{path.name}{SCAN_REPORT_SUFFIX}").is_file(),
                         "last_scanned_at": str(prov.get("timestamp", "")),
                     }
                 )
@@ -2599,6 +2705,7 @@ async def get_catalog_vulnerabilities(
                         cve_status, max_cvss, settings.cvss_fail_threshold
                     ),
                     "crypto_posture": crypto_posture,
+                    "has_scan_report": path.with_name(f"{path.name}{SCAN_REPORT_SUFFIX}").is_file(),
                     "last_scanned_at": str(prov.get("timestamp", "")),
                 }
             )
@@ -2648,6 +2755,16 @@ async def get_catalog_vulnerabilities(
             1
             for c in cached_components
             if (c.get("crypto_posture") or {}).get("scan_status") == "MANIFEST_ONLY_UNINSPECTED"
+        ),
+        "scan_reports_present": sum(1 for c in cached_components if c.get("has_scan_report")),
+        "scan_reports_missing": sum(1 for c in cached_components if not c.get("has_scan_report")),
+        "scan_report_coverage_pct": (
+            round(
+                100.0 * sum(1 for c in cached_components if c.get("has_scan_report")) / len(cached_components),
+                1,
+            )
+            if cached_components
+            else 100.0
         ),
     }
     return {
@@ -2885,6 +3002,7 @@ async def remediate_vulnerable_components(
     comp_filters: list[str] | None = None,
     concurrency: int | None = None,
     only_unscanned: bool = False,
+    defer_missing_reports: bool = False,
 ) -> dict[str, Any]:
     """Rescan cached artifacts via SBOM PURL drift + ClamAV DB-version checks, refresh OCI 1.1 scan reports, and quarantine/upgrade vulnerable versions."""
     import app.scanner as scanner_mod
@@ -3087,7 +3205,13 @@ async def remediate_vulnerable_components(
                 current_clamav_db_version=effective_clamav_db,
                 current_clamav_status=effective_clamav_status,
             )
-            if settings.scan_report_enabled and (drift["changed"] or prev_report is None):
+            if (
+                settings.scan_report_enabled
+                and (
+                    (prev_report is not None and drift["changed"])
+                    or (prev_report is None and not defer_missing_reports)
+                )
+            ):
                 try:
                     digests_for_report = compute_digests(path)
                     sbom_sha = compute_file_sha256(sbom_path) if sbom_path.is_file() else ""
@@ -4226,6 +4350,134 @@ async def batch_lookup_boms(
             "missing": missing,
         }
     )
+
+
+async def backfill_missing_scan_reports(
+    *,
+    settings: Settings,
+    app_instance: FastAPI,
+    ecosystems: set[str] | None = None,
+    limit: int = 25,
+    item_delay_seconds: float = 0.25,
+    respect_idle: bool = True,
+) -> dict[str, Any]:
+    """Retroactively generate dual-signed `.scan-report.cdx.json` sidecars for cached components missing them.
+
+    Prioritizes ecosystems in order: oci -> homebrew -> pypi -> maven, running at concurrency=1
+    and yielding immediately if live registry/package pull traffic arrives while respect_idle=True.
+    """
+    active_ecosystems = ecosystems or {"oci", "homebrew", "pypi", "maven"}
+    missing_targets: list[tuple[str, Path, Path, str, str, str]] = []
+
+    if "oci" in active_ecosystems:
+        registry_root = settings.oss_data_root / "harbor" / "registry"
+        if registry_root.is_dir():
+            for ns_dir in sorted(registry_root.iterdir()):
+                if not ns_dir.is_dir() or ns_dir.is_symlink():
+                    continue
+                for path in sorted(ns_dir.rglob("*")):
+                    if (
+                        not path.is_file()
+                        or path.is_symlink()
+                        or path.name.endswith(_SIDECAR_SUFFIXES)
+                        or "/manifests/" not in path.as_posix()
+                    ):
+                        continue
+                    if path.with_name(f"{path.name}{SCAN_REPORT_SUFFIX}").is_file():
+                        continue
+                    rel = path.relative_to(ns_dir).as_posix()
+                    repo_part, _, tag_part = rel.partition("/manifests/")
+                    missing_targets.append(("oci", ns_dir, path, rel, repo_part, tag_part or "latest"))
+
+    for eco, root_dir in (
+        ("homebrew", settings.trusted_homebrew_bottles_dir),
+        ("pypi", settings.trusted_pypi_dir),
+        ("maven", settings.trusted_maven_dir),
+    ):
+        if eco not in active_ecosystems or not root_dir.is_dir():
+            continue
+        for path in sorted(root_dir.rglob("*")):
+            if not path.is_file() or path.is_symlink() or path.name.endswith(_SIDECAR_SUFFIXES):
+                continue
+            if path.with_name(f"{path.name}{SCAN_REPORT_SUFFIX}").is_file():
+                continue
+            rel = path.relative_to(root_dir).as_posix()
+            pkg_name, pkg_version = extract_package_coordinates(eco, rel)
+            missing_targets.append((eco, root_dir, path, rel, pkg_name or rel, pkg_version or "unknown"))
+
+    total_missing_before = len(missing_targets)
+    batch_limit = max(1, int(limit))
+    created = 0
+    quarantined = 0
+    processed = 0
+    yielded_for_traffic = False
+
+    for eco, _, path, _, component, _ in missing_targets[:batch_limit]:
+        if respect_idle and not is_gateway_idle(app_instance, settings.idle_backfill_quiet_seconds):
+            yielded_for_traffic = True
+            break
+        if not path.exists() or path.with_name(f"{path.name}{SCAN_REPORT_SUFFIX}").is_file():
+            continue
+        res = await remediate_vulnerable_components(
+            settings=settings,
+            app_instance=app_instance,
+            ecosystems={eco},
+            comp_filters=[component],
+            concurrency=1,
+            defer_missing_reports=False,
+        )
+        processed += 1
+        created += int(res.get("drift_updated_count", 0))
+        quarantined += int(res.get("quarantined_count", 0))
+        if item_delay_seconds > 0:
+            await asyncio.sleep(item_delay_seconds)
+
+    remaining_missing = max(0, total_missing_before - created - quarantined)
+    return {
+        "status": "backfilled",
+        "ecosystems": sorted(active_ecosystems),
+        "total_missing_before": total_missing_before,
+        "processed": processed,
+        "created": created,
+        "quarantined": quarantined,
+        "remaining_missing": remaining_missing,
+        "yielded_for_traffic": yielded_for_traffic,
+    }
+
+
+@app.post("/catalog/backfill-scan-reports")
+async def trigger_backfill_scan_reports(
+    request: Request,
+    settings: Annotated[Settings, Depends(get_settings)],
+    x_gatekeeper_token: Annotated[str | None, Header()] = None,
+    ecosystem: str | None = None,
+    limit: int = 25,
+    wait: bool = True,
+    respect_idle: bool = False,
+) -> JSONResponse:
+    """Admin endpoint to retroactively generate dual-signed `.scan-report.cdx.json` sidecars for cached components."""
+    require_admin_token(x_gatekeeper_token, settings)
+    eco_filter = _parse_ecosystem_filter(ecosystem)
+    if not wait or settings.gatekeeper_role == "frontend":
+        bus = get_job_bus(request.app, settings)
+        job = await bus.enqueue(
+            "backfill_scan_reports",
+            {
+                "ecosystem": ecosystem,
+                "limit": max(1, min(limit, 500)),
+                "respect_idle": respect_idle,
+            },
+        )
+        return JSONResponse(status_code=202, content=job)
+    summary = await backfill_missing_scan_reports(
+        settings=settings,
+        app_instance=request.app,
+        ecosystems=eco_filter,
+        limit=max(1, min(limit, 500)),
+        item_delay_seconds=0.0 if not respect_idle else settings.idle_backfill_item_delay_seconds,
+        respect_idle=respect_idle,
+    )
+    return JSONResponse(content=summary)
 
 
 @app.post("/catalog/backfill-boms")

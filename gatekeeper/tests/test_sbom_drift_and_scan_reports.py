@@ -14,7 +14,9 @@ from app.bom_generator import compute_file_sha256, generate_artifact_boms
 from app.config import Settings
 from app.main import (
     app,
+    backfill_missing_scan_reports,
     initialize_storage_and_keys,
+    is_gateway_idle,
     quarantine_scan_sign_and_promote,
     remediate_vulnerable_components,
 )
@@ -394,3 +396,119 @@ def test_daily_digest_renders_sbom_drift_and_clamav_freshness():
     assert "SBOM Vulnerability Drift" in html_out
     assert "OCI 1.1 Scan Reports Refreshed" in html_out
     assert "ClamAV Signature DB Rescans" in html_out
+
+
+@pytest.mark.asyncio
+async def test_idle_backfill_yields_to_live_traffic_and_prioritizes_oci_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    settings = _make_test_settings(tmp_path)
+    settings.scan_report_enabled = False  # Simulate pre-upgrade cached artifacts without scan reports
+    settings.idle_backfill_quiet_seconds = 10.0
+
+    import app.scanner as scanner_mod
+
+    async def _fake_clamd_ok(file_path, host, port, required=True):
+        return True, "CLAMD_OK"
+
+    async def _fake_clamd_ver(host, port, timeout=5.0):
+        return True, "27545", "ClamAV 1.4.2/27545/2026"
+
+    async def _fake_osv_batch_clean(purls, chunk_size=100):
+        return True, 0.0, [], [], "OSV_BATCH_OK"
+
+    async def _fake_osv_single(eco, name, ver):
+        return True, 0.0, [], "OSV_OK"
+
+    monkeypatch.setattr(scanner_mod, "scan_with_clamd_instream", _fake_clamd_ok)
+    monkeypatch.setattr(scanner_mod, "query_clamd_version", _fake_clamd_ver)
+    monkeypatch.setattr(scanner_mod, "query_osv_batch_purls", _fake_osv_batch_clean)
+    monkeypatch.setattr(scanner_mod, "query_osv_vulnerabilities", _fake_osv_single)
+
+    # Promote 1 OCI manifest and 1 PyPI wheel without scan reports
+    manifest_src = tmp_path / "oci-manifest.json"
+    manifest_src.write_text(
+        json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "layers": []}),
+        encoding="utf-8",
+    )
+    dest_manifest = (
+        settings.oss_data_root
+        / "harbor"
+        / "registry"
+        / "chainguard-cache"
+        / "chainguard"
+        / "jre"
+        / "manifests"
+        / "21"
+    )
+    await quarantine_scan_sign_and_promote(
+        staged_file=manifest_src,
+        dest_file=dest_manifest,
+        ecosystem="oci",
+        artifact_rel_path="chainguard-cache/chainguard/jre/manifests/21",
+        settings=settings,
+    )
+
+    whl_src = _make_wheel(tmp_path / "idlepkg-2.0.0-py3-none-any.whl", "idlepkg", version="2.0.0")
+    dest_whl = settings.trusted_pypi_dir / "idlepkg" / "idlepkg-2.0.0-py3-none-any.whl"
+    await quarantine_scan_sign_and_promote(
+        staged_file=whl_src,
+        dest_file=dest_whl,
+        ecosystem="pypi",
+        artifact_rel_path="idlepkg/idlepkg-2.0.0-py3-none-any.whl",
+        settings=settings,
+    )
+
+    # Enable scan reports after "upgrade"
+    settings.scan_report_enabled = True
+    client = TestClient(app)
+
+    # Verify coverage starts at 0%
+    v0 = client.get("/catalog/vulnerabilities").json()["summary"]
+    assert v0["scan_reports_present"] == 0
+    assert v0["scan_reports_missing"] == 2
+    assert v0["scan_report_coverage_pct"] == 0.0
+
+    # Verify hourly sweep with defer_missing_reports=True does NOT stampede missing reports
+    res_defer = await remediate_vulnerable_components(
+        settings=settings, app_instance=app, defer_missing_reports=True
+    )
+    assert res_defer["drift_updated_count"] == 0
+
+    # Simulate live pull traffic -> idle backfill MUST yield immediately
+    app.state.active_pull_requests = 1
+    assert is_gateway_idle(app, 10.0) is False
+    res_busy = await backfill_missing_scan_reports(
+        settings=settings, app_instance=app, limit=5, item_delay_seconds=0.0, respect_idle=True
+    )
+    assert res_busy["yielded_for_traffic"] is True
+    assert res_busy["created"] == 0
+
+    # Clear traffic -> idle backfill runs with limit=1 and prioritizes OCI first
+    app.state.active_pull_requests = 0
+    app.state.last_pull_traffic_ts = 0.0
+    assert is_gateway_idle(app, 10.0) is True
+    res_oci = await backfill_missing_scan_reports(
+        settings=settings, app_instance=app, limit=1, item_delay_seconds=0.0, respect_idle=True
+    )
+    assert res_oci["created"] == 1
+    assert res_oci["remaining_missing"] == 1
+    assert dest_manifest.with_name(f"{dest_manifest.name}{SCAN_REPORT_SUFFIX}").is_file()
+    assert not dest_whl.with_name(f"{dest_whl.name}{SCAN_REPORT_SUFFIX}").is_file()
+
+    # Use admin endpoint POST /catalog/backfill-scan-reports to finish the remaining PyPI artifact
+    resp_api = client.post(
+        "/catalog/backfill-scan-reports?limit=5",
+        headers={"X-Gatekeeper-Token": "test-admin-token"},
+    )
+    assert resp_api.status_code == 200
+    body = resp_api.json()
+    assert body["created"] == 1
+    assert body["remaining_missing"] == 0
+    assert dest_whl.with_name(f"{dest_whl.name}{SCAN_REPORT_SUFFIX}").is_file()
+
+    # Coverage is now 100%
+    v1 = client.get("/catalog/vulnerabilities").json()["summary"]
+    assert v1["scan_reports_present"] == 2
+    assert v1["scan_reports_missing"] == 0
+    assert v1["scan_report_coverage_pct"] == 100.0

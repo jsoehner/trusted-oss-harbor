@@ -167,6 +167,9 @@ def build_daily_digest(
     clean = int(summary.get("clean", 0))
     unscanned = int(summary.get("unscanned", 0))
     q_count = int(summary.get("quarantined", len(quarantined)))
+    sr_present = summary.get("scan_reports_present")
+    sr_missing = summary.get("scan_reports_missing")
+    sr_pct = summary.get("scan_report_coverage_pct")
     threshold = health.get("cvss_fail_threshold", 7.0)
 
     event_counts: dict[str, int] = {}
@@ -224,6 +227,11 @@ def build_daily_digest(
             f"Vulnerability Drift={len(drift_detected_events)} | "
             f"OCI 1.1 Scan Reports Updated={len(scan_report_updated_events)} | "
             f"ClamAV DB Rescans={len(clamav_rescan_events)} (Malware Quarantined={len(malware_quarantined_events)})"
+            + (
+                f" | VEX Scan Report Coverage={sr_present}/{total} ({sr_pct}%)"
+                if sr_present is not None and sr_pct is not None
+                else ""
+            )
         ),
         f"Events (last {hours}h) : {len(recent_events)}",
     ]
@@ -385,7 +393,16 @@ def render_daily_digest_html(
     reports_updated = sum(1 for ev in activity_events if str(ev.get("event", "")) == "SCAN_REPORT_UPDATED")
     clamav_rescans = sum(1 for ev in activity_events if str(ev.get("event", "")) == "CLAMAV_DB_RESCAN")
     malware_quar = sum(1 for ev in activity_events if str(ev.get("event", "")) == "QUARANTINED_MALWARE")
-    if drift_sweeps or drift_detected or reports_updated or clamav_rescans or malware_quar:
+    sr_present_h = summary.get("scan_reports_present")
+    sr_missing_h = summary.get("scan_reports_missing")
+    sr_pct_h = summary.get("scan_report_coverage_pct")
+    if drift_sweeps or drift_detected or reports_updated or clamav_rescans or malware_quar or sr_present_h is not None:
+        cov_row = ""
+        if sr_present_h is not None and sr_pct_h is not None:
+            cov_row = (
+                f'<tr style="background:#ffffff;"><td style="padding:9px 14px;border-top:1px solid #e2e8f0;font-size:12px;font-weight:700;color:#475569;">VEX Scan Report Coverage</td>'
+                f'<td style="padding:9px 14px;border-top:1px solid #e2e8f0;font-size:13px;color:#1e293b;"><strong>{int(sr_present_h)}</strong> / {total} ({float(sr_pct_h):.1f}%) &nbsp;|&nbsp; Remaining Idle Backfill: <strong>{int(sr_missing_h or 0)}</strong></td></tr>'
+            )
         sections_html.append(
             '<div style="margin-top:16px;">'
             '<div style="font-size:12px;font-weight:700;letter-spacing:0.8px;text-transform:uppercase;color:#475569;margin-bottom:8px;">SBOM Vulnerability Drift &amp; ClamAV Freshness</div>'
@@ -394,6 +411,7 @@ def render_daily_digest_html(
             f'<td style="padding:9px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;color:#1e293b;">{drift_sweeps} scheduled check(s) &nbsp;|&nbsp; Findings Drift Detected: <strong>{drift_detected}</strong> &nbsp;|&nbsp; OCI 1.1 Scan Reports Refreshed: <strong>{reports_updated}</strong></td></tr>'
             f'<tr style="background:#f8fafc;"><td style="padding:9px 14px;font-size:12px;font-weight:700;color:#475569;">ClamAV Signature DB Rescans</td>'
             f'<td style="padding:9px 14px;font-size:13px;color:#1e293b;">{clamav_rescans} DB-triggered rescan(s) &nbsp;|&nbsp; Malware Quarantined: <strong>{malware_quar}</strong></td></tr>'
+            f"{cov_row}"
             "</table></div>"
         )
 

@@ -109,6 +109,21 @@ class Settings(BaseSettings):
     scan_report_enabled: bool = Field(
         default=True, alias="SCAN_REPORT_ENABLED"
     )
+    idle_scan_report_backfill_enabled: bool = Field(
+        default=True, alias="IDLE_SCAN_REPORT_BACKFILL_ENABLED"
+    )
+    idle_backfill_quiet_seconds: float = Field(
+        default=30.0, alias="IDLE_BACKFILL_QUIET_SECONDS"
+    )
+    idle_backfill_poll_seconds: float = Field(
+        default=15.0, alias="IDLE_BACKFILL_POLL_SECONDS"
+    )
+    idle_backfill_batch_size: int = Field(
+        default=25, alias="IDLE_BACKFILL_BATCH_SIZE"
+    )
+    idle_backfill_item_delay_seconds: float = Field(
+        default=0.25, alias="IDLE_BACKFILL_ITEM_DELAY_SECONDS"
+    )
     gc_retention_versions: int = Field(
         default=0, alias="GC_RETENTION_VERSIONS"
     )

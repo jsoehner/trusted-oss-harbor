@@ -17,6 +17,7 @@ from app.bus import create_job_bus
 from app.config import Settings
 from app.main import (
     _hourly_cve_rescan_loop,
+    _idle_scan_report_backfill_loop,
     app,
     handle_engine_job,
     initialize_storage_and_keys,
@@ -60,6 +61,10 @@ async def run_engine() -> None:
     if settings.cve_rescan_interval_seconds > 0:
         rescan_task = asyncio.create_task(_hourly_cve_rescan_loop(app))
 
+    backfill_task: asyncio.Task[None] | None = None
+    if settings.scan_report_enabled and settings.idle_scan_report_backfill_enabled:
+        backfill_task = asyncio.create_task(_idle_scan_report_backfill_loop(app))
+
     digest_task: asyncio.Task[None] | None = None
     if os.getenv("DIGEST_ENABLED", "false").lower() in {"1", "true", "yes"}:
         digest_task = asyncio.create_task(
@@ -81,7 +86,7 @@ async def run_engine() -> None:
         )
     finally:
         stop_event.set()
-        for task in (rescan_task, digest_task):
+        for task in (rescan_task, backfill_task, digest_task):
             if task is not None:
                 task.cancel()
                 try:
