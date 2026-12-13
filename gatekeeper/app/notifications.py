@@ -185,6 +185,21 @@ def build_daily_digest(
     new_version_events = [
         ev for ev in recent_events if str(ev.get("event", "")) == "NEW_VERSION_ADDED"
     ]
+    drift_sweep_events = [
+        ev for ev in recent_events if str(ev.get("event", "")) == "HOURLY_CVE_RESCAN"
+    ]
+    drift_detected_events = [
+        ev for ev in recent_events if str(ev.get("event", "")) == "VULNERABILITY_DRIFT_DETECTED"
+    ]
+    scan_report_updated_events = [
+        ev for ev in recent_events if str(ev.get("event", "")) == "SCAN_REPORT_UPDATED"
+    ]
+    clamav_rescan_events = [
+        ev for ev in recent_events if str(ev.get("event", "")) == "CLAMAV_DB_RESCAN"
+    ]
+    malware_quarantined_events = [
+        ev for ev in recent_events if str(ev.get("event", "")) == "QUARANTINED_MALWARE"
+    ]
 
     date_str = now.strftime("%Y-%m-%d")
     subject = (
@@ -202,6 +217,13 @@ def build_daily_digest(
             f"Artifact Activity (last {hours}h): "
             f"Requested={len(requested_events)} (hits={req_hits}, misses={req_misses}) | "
             f"New Artifacts={len(new_artifact_events)} | New Versions={len(new_version_events)}"
+        ),
+        (
+            f"SBOM Drift & AV Freshness (last {hours}h): "
+            f"SBOM Drift Sweeps={len(drift_sweep_events)} | "
+            f"Vulnerability Drift={len(drift_detected_events)} | "
+            f"OCI 1.1 Scan Reports Updated={len(scan_report_updated_events)} | "
+            f"ClamAV DB Rescans={len(clamav_rescan_events)} (Malware Quarantined={len(malware_quarantined_events)})"
         ),
         f"Events (last {hours}h) : {len(recent_events)}",
     ]
@@ -357,6 +379,24 @@ def render_daily_digest_html(
         badge_bg, badge_fg, badge_label, accent = "#059669", "#ffffff", "ALL HEALTHY", "#059669"
 
     sections_html: list[str] = []
+
+    drift_sweeps = sum(1 for ev in activity_events if str(ev.get("event", "")) == "HOURLY_CVE_RESCAN")
+    drift_detected = sum(1 for ev in activity_events if str(ev.get("event", "")) == "VULNERABILITY_DRIFT_DETECTED")
+    reports_updated = sum(1 for ev in activity_events if str(ev.get("event", "")) == "SCAN_REPORT_UPDATED")
+    clamav_rescans = sum(1 for ev in activity_events if str(ev.get("event", "")) == "CLAMAV_DB_RESCAN")
+    malware_quar = sum(1 for ev in activity_events if str(ev.get("event", "")) == "QUARANTINED_MALWARE")
+    if drift_sweeps or drift_detected or reports_updated or clamav_rescans or malware_quar:
+        sections_html.append(
+            '<div style="margin-top:16px;">'
+            '<div style="font-size:12px;font-weight:700;letter-spacing:0.8px;text-transform:uppercase;color:#475569;margin-bottom:8px;">SBOM Vulnerability Drift &amp; ClamAV Freshness</div>'
+            '<table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="border:1px solid #e2e8f0;border-radius:8px;overflow:hidden;border-collapse:separate;">'
+            f'<tr style="background:#ffffff;"><td style="padding:9px 14px;border-bottom:1px solid #e2e8f0;font-size:12px;font-weight:700;color:#475569;width:210px;">SBOM Drift Sweeps</td>'
+            f'<td style="padding:9px 14px;border-bottom:1px solid #e2e8f0;font-size:13px;color:#1e293b;">{drift_sweeps} scheduled check(s) &nbsp;|&nbsp; Findings Drift Detected: <strong>{drift_detected}</strong> &nbsp;|&nbsp; OCI 1.1 Scan Reports Refreshed: <strong>{reports_updated}</strong></td></tr>'
+            f'<tr style="background:#f8fafc;"><td style="padding:9px 14px;font-size:12px;font-weight:700;color:#475569;">ClamAV Signature DB Rescans</td>'
+            f'<td style="padding:9px 14px;font-size:13px;color:#1e293b;">{clamav_rescans} DB-triggered rescan(s) &nbsp;|&nbsp; Malware Quarantined: <strong>{malware_quar}</strong></td></tr>'
+            "</table></div>"
+        )
+
     if retention_data:
         disk_used = _fmt_bytes(int(retention_data.get("disk_used_bytes", 0)))
         disk_total = _fmt_bytes(int(retention_data.get("disk_total_bytes", 0)))

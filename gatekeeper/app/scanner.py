@@ -56,6 +56,8 @@ class ScanVerdict:
     max_cvss: float = 0.0
     reason: str = "OK"
     cve_ids: tuple[str, ...] = field(default_factory=tuple)
+    clamav_db_version: str = ""
+    findings: tuple[dict[str, Any], ...] = field(default_factory=tuple)
 
 
 def inspect_archive_safety(
@@ -127,6 +129,44 @@ def inspect_archive_safety(
     return True, "CLEAN"
 
 
+def parse_clamd_db_version(version_response: str) -> str:
+    """Extract the numeric signature DB revision from a clamd VERSION reply.
+
+    Example: 'ClamAV 1.4.2/27541/Thu Dec 12 08:23:14 2026' -> '27541'.
+    """
+    raw = (version_response or "").strip("\x00\r\n ")
+    if not raw:
+        return ""
+    parts = [p.strip() for p in raw.split("/")]
+    if len(parts) >= 2 and parts[1]:
+        return parts[1]
+    return raw
+
+
+async def query_clamd_version(
+    host: str, port: int, timeout: float = 5.0
+) -> tuple[bool, str, str]:
+    """Query clamd via TCP zVERSION to retrieve the live virus signature DB revision."""
+    try:
+        reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(host, port), timeout=timeout
+        )
+        try:
+            writer.write(b"zVERSION\x00")
+            await writer.drain()
+            response_bytes = await asyncio.wait_for(reader.read(1024), timeout=timeout)
+            raw = response_bytes.decode("utf-8", errors="replace").strip("\x00\r\n ")
+        finally:
+            writer.close()
+            await writer.wait_closed()
+        db_ver = parse_clamd_db_version(raw)
+        if db_ver:
+            return True, db_ver, raw
+        return False, "", raw or "CLAMD_VERSION_EMPTY"
+    except (OSError, asyncio.TimeoutError) as exc:
+        return False, "", f"CLAMD_VERSION_UNAVAILABLE ({exc})"
+
+
 async def scan_with_clamd_instream(
     file_path: Path, host: str, port: int, required: bool = True
 ) -> tuple[bool, str]:
@@ -163,13 +203,17 @@ async def scan_with_clamd_instream(
         return False, f"ClamAV daemon unreachable at {host}:{port}: {exc}"
 
 
-def _extract_trivy_findings(report: dict[str, Any]) -> tuple[float, list[str]]:
-    """Extract maximum CVSS score and HIGH/CRITICAL vulnerability IDs from Trivy JSON."""
+def _extract_trivy_findings_detailed(
+    report: dict[str, Any],
+) -> tuple[float, list[str], list[dict[str, Any]]]:
+    """Extract max CVSS, HIGH/CRITICAL IDs, and structured findings from Trivy JSON."""
     max_cvss = 0.0
     vuln_ids: list[str] = []
+    findings: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
     for result in report.get("Results", []) or []:
         for vuln in result.get("Vulnerabilities", []) or []:
-            severity = str(vuln.get("Severity", "")).upper()
+            severity = str(vuln.get("Severity", "")).upper() or "UNKNOWN"
             vuln_id = str(vuln.get("VulnerabilityID", "")).strip()
             cvss_val = 0.0
             for source_scores in (vuln.get("CVSS") or {}).values():
@@ -182,10 +226,78 @@ def _extract_trivy_findings(report: dict[str, Any]) -> tuple[float, list[str]]:
                 cvss_val = 9.0
             elif severity == "HIGH" and cvss_val == 0.0:
                 cvss_val = 7.5
+            elif severity == "MEDIUM" and cvss_val == 0.0:
+                cvss_val = 5.0
+            elif severity == "LOW" and cvss_val == 0.0:
+                cvss_val = 2.5
             max_cvss = max(max_cvss, cvss_val)
             if severity in {"HIGH", "CRITICAL"} and vuln_id and vuln_id not in vuln_ids:
                 vuln_ids.append(vuln_id)
+            pkg_id = str(
+                (vuln.get("PkgIdentifier") or {}).get("PURL")
+                or vuln.get("PkgID")
+                or vuln.get("PkgName")
+                or ""
+            ).strip()
+            fixed = str(vuln.get("FixedVersion", "")).strip()
+            key = (vuln_id, pkg_id)
+            if vuln_id and key not in seen_keys:
+                seen_keys.add(key)
+                findings.append(
+                    {
+                        "id": vuln_id,
+                        "aliases": [],
+                        "severity": severity,
+                        "cvss": round(cvss_val, 1),
+                        "affected_purl": pkg_id,
+                        "fixed_versions": [fixed] if fixed else [],
+                        "source": "Trivy",
+                        "summary": str(vuln.get("Title") or vuln.get("Description") or "")[:240],
+                    }
+                )
+    return max_cvss, vuln_ids, findings
+
+
+def _extract_trivy_findings(report: dict[str, Any]) -> tuple[float, list[str]]:
+    """Extract maximum CVSS score and HIGH/CRITICAL vulnerability IDs from Trivy JSON."""
+    max_cvss, vuln_ids, _ = _extract_trivy_findings_detailed(report)
     return max_cvss, vuln_ids
+
+
+async def scan_sbom_with_trivy(
+    sbom_path: Path,
+) -> tuple[bool, float, list[str], list[dict[str, Any]], str]:
+    """Run Trivy SBOM vulnerability scan against a CycloneDX SBOM without unpacking archives."""
+    trivy_bin = shutil.which("trivy")
+    if not trivy_bin:
+        return False, 0.0, [], [], "TRIVY_NOT_INSTALLED"
+    if not sbom_path.is_file():
+        return False, 0.0, [], [], "SBOM_MISSING"
+
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            trivy_bin,
+            "sbom",
+            "--quiet",
+            "--format",
+            "json",
+            "--scanners",
+            "vuln",
+            str(sbom_path),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=60.0)
+        if proc.returncode != 0:
+            err_msg = stderr.decode("utf-8", errors="replace").strip()
+            logger.warning("Trivy SBOM scan returned %s: %s", proc.returncode, err_msg)
+            return False, 0.0, [], [], f"TRIVY_SBOM_ERROR ({proc.returncode})"
+        report = json.loads(stdout.decode("utf-8", errors="replace") or "{}")
+        max_cvss, vuln_ids, findings = _extract_trivy_findings_detailed(report)
+        return True, max_cvss, vuln_ids, findings, "TRIVY_SBOM_OK"
+    except Exception as exc:
+        logger.warning("Trivy SBOM scan failed: %s", exc)
+        return False, 0.0, [], [], f"TRIVY_SBOM_EXCEPTION ({exc})"
 
 
 async def scan_with_trivy(file_path: Path) -> tuple[bool, float, list[str], str]:
@@ -269,6 +381,127 @@ async def query_osv_vulnerabilities(
     return True, max_cvss, high_or_crit_ids, "OSV_OK"
 
 
+def _parse_osv_vuln_record(vuln: dict[str, Any], affected_purl: str = "") -> dict[str, Any]:
+    """Normalize an OSV vulnerability object into a structured finding dict."""
+    vid = str(vuln.get("id", "")).strip()
+    aliases = [str(a).strip() for a in (vuln.get("aliases") or []) if str(a).strip()]
+    db_spec = vuln.get("database_specific") or {}
+    sev_label = str(db_spec.get("severity", "")).upper()
+    score_val = 0.0
+    for sev in vuln.get("severity") or []:
+        score_str = str(sev.get("score", ""))
+        if score_str.replace(".", "", 1).isdigit():
+            score_val = max(score_val, float(score_str))
+    if sev_label == "CRITICAL" and score_val == 0.0:
+        score_val = 9.0
+    elif sev_label == "HIGH" and score_val == 0.0:
+        score_val = 7.5
+    elif sev_label in {"MODERATE", "MEDIUM"} and score_val == 0.0:
+        score_val = 5.0
+    elif sev_label == "LOW" and score_val == 0.0:
+        score_val = 2.5
+
+    if not sev_label:
+        if score_val >= 9.0:
+            sev_label = "CRITICAL"
+        elif score_val >= 7.0:
+            sev_label = "HIGH"
+        elif score_val >= 4.0:
+            sev_label = "MEDIUM"
+        elif score_val > 0.0:
+            sev_label = "LOW"
+        else:
+            sev_label = "UNKNOWN"
+    elif sev_label == "MODERATE":
+        sev_label = "MEDIUM"
+
+    fixed_versions: list[str] = []
+    for aff in vuln.get("affected") or []:
+        for rng in aff.get("ranges") or []:
+            for ev in rng.get("events") or []:
+                fixed = str(ev.get("fixed", "")).strip()
+                if fixed and fixed not in fixed_versions:
+                    fixed_versions.append(fixed)
+
+    return {
+        "id": vid,
+        "aliases": sorted(set(aliases)),
+        "severity": sev_label,
+        "cvss": round(score_val, 1),
+        "affected_purl": affected_purl,
+        "fixed_versions": fixed_versions,
+        "source": "OSV",
+        "summary": str(vuln.get("summary") or "")[:240],
+    }
+
+
+async def query_osv_batch_purls(
+    purls: list[str],
+    chunk_size: int = 100,
+) -> tuple[bool, float, list[str], list[dict[str, Any]], str]:
+    """Query OSV.dev /v1/querybatch for a list of SBOM PURLs and hydrate full vulnerability metadata."""
+    clean_purls = list(dict.fromkeys(p.strip() for p in purls if p and p.strip()))
+    if not clean_purls:
+        return False, 0.0, [], [], "OSV_BATCH_SKIPPED"
+
+    raw_hits: list[tuple[str, dict[str, Any]]] = []
+    ids_needing_hydration: set[str] = set()
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            for idx in range(0, len(clean_purls), max(1, chunk_size)):
+                chunk = clean_purls[idx : idx + max(1, chunk_size)]
+                payload = {"queries": [{"package": {"purl": p}} for p in chunk]}
+                resp = await client.post("https://api.osv.dev/v1/querybatch", json=payload)
+                if resp.status_code != 200:
+                    return False, 0.0, [], [], f"OSV_BATCH_HTTP_{resp.status_code}"
+                results = (resp.json() or {}).get("results") or []
+                for purl, res in zip(chunk, results):
+                    for vuln in (res or {}).get("vulns") or []:
+                        vid = str(vuln.get("id", "")).strip()
+                        if not vid:
+                            continue
+                        raw_hits.append((purl, vuln))
+                        if "severity" not in vuln and "database_specific" not in vuln:
+                            ids_needing_hydration.add(vid)
+
+            hydrated: dict[str, dict[str, Any]] = {}
+            if ids_needing_hydration:
+                hyd_sem = asyncio.Semaphore(8)
+
+                async def _fetch_vuln(vid: str) -> None:
+                    async with hyd_sem:
+                        try:
+                            v_resp = await client.get(f"https://api.osv.dev/v1/vulns/{vid}")
+                            if v_resp.status_code == 200:
+                                hydrated[vid] = v_resp.json()
+                        except Exception:
+                            return
+
+                await asyncio.gather(*(_fetch_vuln(vid) for vid in sorted(ids_needing_hydration)))
+    except Exception as exc:
+        return False, 0.0, [], [], f"OSV_BATCH_OFFLINE ({exc})"
+
+    max_cvss = 0.0
+    high_or_crit_ids: list[str] = []
+    findings: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    for purl, vuln in raw_hits:
+        vid = str(vuln.get("id", "")).strip()
+        full_vuln = hydrated.get(vid, vuln)
+        finding = _parse_osv_vuln_record(full_vuln, affected_purl=purl)
+        key = (finding["id"], purl)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        findings.append(finding)
+        max_cvss = max(max_cvss, float(finding["cvss"]))
+        if (finding["severity"] in {"HIGH", "CRITICAL"} or float(finding["cvss"]) >= 7.0) and vid:
+            if vid not in high_or_crit_ids:
+                high_or_crit_ids.append(vid)
+
+    return True, max_cvss, high_or_crit_ids, findings, "OSV_BATCH_OK"
+
+
 async def evaluate_artifact_security(
     file_path: Path,
     clamav_host: str,
@@ -286,6 +519,9 @@ async def evaluate_artifact_security(
     av_ok, av_status = await scan_with_clamd_instream(
         file_path, clamav_host, clamav_port, required=clamav_required
     )
+    clamav_db_version = ""
+    if av_status == "CLAMD_OK" or (not av_ok and "unreachable" not in av_status.lower()):
+        _, clamav_db_version, _ = await query_clamd_version(clamav_host, clamav_port, timeout=2.0)
     if not av_ok:
         return ScanVerdict(
             passed=False,
@@ -293,6 +529,7 @@ async def evaluate_artifact_security(
             cve_status="SKIPPED",
             max_cvss=simulated_cvss,
             reason=f"Antivirus gate rejected artifact: {av_status}",
+            clamav_db_version=clamav_db_version,
         )
 
     effective_cvss = simulated_cvss
@@ -313,6 +550,7 @@ async def evaluate_artifact_security(
                 cve_status=f"FAILED ({trivy_note})",
                 max_cvss=effective_cvss,
                 reason=f"Vulnerability gate failed closed: Trivy required but unavailable ({trivy_note})",
+                clamav_db_version=clamav_db_version,
             )
 
     if mode in {"auto", "osv"} and package_ecosystem and package_name and package_version:
@@ -335,6 +573,7 @@ async def evaluate_artifact_security(
             max_cvss=effective_cvss,
             reason=f"Vulnerability gate rejected artifact: High/Critical defect CVSS {effective_cvss:.1f} >= {cvss_threshold:.1f}{cve_detail}",
             cve_ids=tuple(detected_cves),
+            clamav_db_version=clamav_db_version,
         )
 
     note_suffix = f" [{','.join(scanner_notes)}]" if scanner_notes else ""
@@ -345,4 +584,5 @@ async def evaluate_artifact_security(
         max_cvss=effective_cvss,
         reason="OK",
         cve_ids=tuple(detected_cves),
+        clamav_db_version=clamav_db_version,
     )

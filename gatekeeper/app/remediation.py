@@ -37,6 +37,9 @@ _ARTIFACT_SIDECARS = (
     ".cbom.cdx.json",
     ".cbom.cdx.json.asc",
     ".cbom.cdx.json.mldsa65",
+    ".scan-report.cdx.json",
+    ".scan-report.cdx.json.asc",
+    ".scan-report.cdx.json.mldsa65",
 )
 
 

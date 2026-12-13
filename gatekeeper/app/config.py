@@ -100,6 +100,15 @@ class Settings(BaseSettings):
     cve_rescan_interval_seconds: int = Field(
         default=3600, alias="CVE_RESCAN_INTERVAL_SECONDS"
     )
+    sbom_drift_scan_enabled: bool = Field(
+        default=True, alias="SBOM_DRIFT_SCAN_ENABLED"
+    )
+    clamav_rescan_on_db_update: bool = Field(
+        default=True, alias="CLAMAV_RESCAN_ON_DB_UPDATE"
+    )
+    scan_report_enabled: bool = Field(
+        default=True, alias="SCAN_REPORT_ENABLED"
+    )
     gc_retention_versions: int = Field(
         default=0, alias="GC_RETENTION_VERSIONS"
     )

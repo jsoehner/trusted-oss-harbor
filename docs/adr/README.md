@@ -19,3 +19,4 @@
 | [0015](0015-vvah-local-llm-security-assessment-and-ssrf-rate-limit-hardening.md) | Local-LLM Agentic SAST Assessment (VVAH) & Defense-in-Depth SSRF / Gateway Hardening | Accepted | 2026-12-06 |
 | [0016](0016-oci-virtual-pull-through-blob-proxy-and-media-type-fidelity.md) | Virtual OCI Pull-Through Blob Proxy, Manifest `mediaType` Fidelity & Docker Hub `library/` Normalization | Accepted | 2026-12-11 |
 | [0017](0017-oci-blob-scan-backpressure-and-retry-after-throttling.md) | Bounded OCI Blob Scan Concurrency & `HTTP 429 Retry-After` Backpressure | Accepted | 2026-12-11 |
+| [0018](0018-sbom-driven-vulnerability-drift-and-oci-scan-report-referrers.md) | SBOM-Driven Vulnerability Drift Scanning, ClamAV DB-Version Rescanning & Dual-Signed OCI 1.1 Scan Report Referrers | Accepted | 2026-12-13 |

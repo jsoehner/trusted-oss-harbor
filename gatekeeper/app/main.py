@@ -45,6 +45,15 @@ from app.discovery import (
     merge_catalogs,
 )
 from app.scanner import evaluate_artifact_security
+from app.scan_report import (
+    SCAN_REPORT_SUFFIX,
+    build_scan_report_document,
+    compute_scan_drift,
+    extract_sbom_purls,
+    extract_scan_report_summary,
+    load_existing_scan_report,
+    write_and_sign_scan_report,
+)
 from app.signer import (
     SigningError,
     append_provenance_record,
@@ -368,10 +377,12 @@ async def _hourly_cve_rescan_loop(app: FastAPI) -> None:
         try:
             summary = await remediate_vulnerable_components(settings=settings, app_instance=app)
             logger.info(
-                "[CACHE] HOURLY_CVE_RESCAN scanned=%d quarantined=%d upgraded=%d",
+                "[CACHE] HOURLY_CVE_RESCAN scanned=%d quarantined=%d upgraded=%d drift_updated=%d clamav_rescanned=%d",
                 summary["scanned"],
                 summary["quarantined_count"],
                 summary["upgraded_count"],
+                summary.get("drift_updated_count", 0),
+                summary.get("clamav_rescanned_count", 0),
             )
             append_activity_event(
                 settings.activity_log_path,
@@ -380,7 +391,10 @@ async def _hourly_cve_rescan_loop(app: FastAPI) -> None:
                 ecosystem="all",
                 details=(
                     f"scanned={summary['scanned']} clean={summary['clean_count']} "
-                    f"quarantined={summary['quarantined_count']} upgraded={summary['upgraded_count']}"
+                    f"quarantined={summary['quarantined_count']} upgraded={summary['upgraded_count']} "
+                    f"drift_updated={summary.get('drift_updated_count', 0)} "
+                    f"clamav_rescanned={summary.get('clamav_rescanned_count', 0)} "
+                    f"clamav_db={summary.get('clamav_db_version') or 'unchanged'}"
                 ),
             )
             gc_summary = gc_old_component_versions(settings=settings)
@@ -780,8 +794,10 @@ async def quarantine_scan_sign_and_promote(
     sbom_rel = ""
     cbom_rel = ""
     cbom_sha256 = ""
+    sbom_sha256 = ""
     cbom_asset_count = 0
     cbom_scan_status = ""
+    scan_report_rel = ""
 
     if settings.bom_generation_enabled:
         try:
@@ -795,6 +811,7 @@ async def quarantine_scan_sign_and_promote(
                 oci_layer_paths=oci_layer_paths,
             )
             staged_bom_cleanup.extend([sbom_path, cbom_path])
+            sbom_sha256 = compute_file_sha256(sbom_path)
             cbom_sha256 = compute_file_sha256(cbom_path)
             sbom_rel = f"{artifact_rel_path}.sbom.cdx.json"
             cbom_rel = f"{artifact_rel_path}.cbom.cdx.json"
@@ -821,6 +838,45 @@ async def quarantine_scan_sign_and_promote(
         except Exception as exc:
             logger.warning(
                 "[CACHE] BOM generation/signing failed for %s (%s): %s",
+                artifact_rel_path,
+                ecosystem,
+                exc,
+            )
+
+    if settings.scan_report_enabled:
+        try:
+            init_report_doc = build_scan_report_document(
+                ecosystem=ecosystem,
+                pkg_name=pkg_name,
+                pkg_version=pkg_version,
+                artifact_rel_path=artifact_rel_path,
+                digests=digests,
+                findings=list(verdict.findings),
+                max_cvss=verdict.max_cvss,
+                cve_status=verdict.cve_status,
+                scanner_sources=[settings.cve_scanner_mode or "auto"],
+                clamav_status=verdict.clamav_status,
+                clamav_db_version=verdict.clamav_db_version,
+                sbom_sha256=sbom_sha256,
+            )
+            sr_tmp, sr_gpg, sr_pqc, _ = write_and_sign_scan_report(
+                artifact_path=staged_file,
+                report_doc=init_report_doc,
+                settings=settings,
+                atomic_in_place=False,
+            )
+            scan_report_rel = f"{artifact_rel_path}{SCAN_REPORT_SUFFIX}"
+            extra_sidecars[SCAN_REPORT_SUFFIX] = sr_tmp
+            staged_bom_cleanup.append(sr_tmp)
+            if sr_gpg:
+                extra_sidecars[f"{SCAN_REPORT_SUFFIX}.asc"] = sr_gpg
+                staged_bom_cleanup.append(sr_gpg)
+            if sr_pqc:
+                extra_sidecars[f"{SCAN_REPORT_SUFFIX}.mldsa65"] = sr_pqc
+                staged_bom_cleanup.append(sr_pqc)
+        except Exception as exc:
+            logger.warning(
+                "[CACHE] Initial scan report generation/signing failed for %s (%s): %s",
                 artifact_rel_path,
                 ecosystem,
                 exc,
@@ -871,6 +927,8 @@ async def quarantine_scan_sign_and_promote(
         cbom_sha256=cbom_sha256,
         cbom_asset_count=cbom_asset_count,
         cbom_scan_status=cbom_scan_status,
+        clamav_db_version=verdict.clamav_db_version,
+        scan_report_file=scan_report_rel,
     )
     logger.info(
         "[CACHE] PROMOTED ecosystem=%s artifact=%s version=%s clamav=%s cve_status=%s max_cvss=%.1f cves=%s sha256=%s pqc=%s",
@@ -2828,18 +2886,28 @@ async def remediate_vulnerable_components(
     concurrency: int | None = None,
     only_unscanned: bool = False,
 ) -> dict[str, Any]:
-    """Rescan cached artifacts concurrently for newly published CVEs, quarantine vulnerable versions, and fetch clean 'latest'."""
+    """Rescan cached artifacts via SBOM PURL drift + ClamAV DB-version checks, refresh OCI 1.1 scan reports, and quarantine/upgrade vulnerable versions."""
     import app.scanner as scanner_mod
 
-    active_ecosystems = ecosystems or {"oci", "maven", "pypi"}
+    active_ecosystems = ecosystems or {"oci", "maven", "pypi", "homebrew"}
     c_filters = comp_filters or []
     prov_index = _load_latest_provenance_map(settings.provenance_log_path)
     sem = asyncio.Semaphore(max(1, concurrency or settings.warmup_concurrency))
     scanned = 0
     clean_count = 0
+    drift_updated_count = 0
+    clamav_rescanned_count = 0
     quarantined_items: list[dict[str, Any]] = []
     upgraded_items: list[dict[str, Any]] = []
     failed_upgrades: list[dict[str, Any]] = []
+
+    live_clamav_db_version = ""
+    if settings.clamav_rescan_on_db_update:
+        av_ver_ok, av_db_ver, _ = await scanner_mod.query_clamd_version(
+            settings.clamav_host, settings.clamav_port, timeout=2.0
+        )
+        if av_ver_ok:
+            live_clamav_db_version = av_db_ver
 
     targets: list[tuple[str, Path, Path, str, str, str]] = []
     if "oci" in active_ecosystems:
@@ -2860,7 +2928,11 @@ async def remediate_vulnerable_components(
                     repo_part, _, tag_part = rel.partition("/manifests/")
                     targets.append(("oci", ns_dir, path, rel, repo_part, tag_part or "latest"))
 
-    for eco, root_dir in (("maven", settings.trusted_maven_dir), ("pypi", settings.trusted_pypi_dir)):
+    for eco, root_dir in (
+        ("maven", settings.trusted_maven_dir),
+        ("pypi", settings.trusted_pypi_dir),
+        ("homebrew", settings.trusted_homebrew_bottles_dir),
+    ):
         if eco not in active_ecosystems or not root_dir.is_dir():
             continue
         for path in sorted(root_dir.rglob("*")):
@@ -2871,7 +2943,7 @@ async def remediate_vulnerable_components(
             targets.append((eco, root_dir, path, rel, pkg_name or rel, pkg_version or "unknown"))
 
     async def _process_target(target: tuple[str, Path, Path, str, str, str]) -> None:
-        nonlocal scanned, clean_count
+        nonlocal scanned, clean_count, drift_updated_count, clamav_rescanned_count
         eco, root_dir, path, rel, component, version = target
         if not path.exists() or not _matches_component_filter(component, c_filters):
             return
@@ -2892,17 +2964,234 @@ async def remediate_vulnerable_components(
             mode = (settings.cve_scanner_mode or "auto").lower()
             max_cvss = 0.0
             cve_ids: list[str] = []
+            detailed_findings: list[dict[str, Any]] = []
+            scanner_sources: list[str] = []
             cve_status = "OSV_SKIPPED"
-            if mode in {"auto", "osv", "both"} and component and version not in {"", "unknown", "latest"}:
-                _, max_cvss, cve_ids, cve_status = await scanner_mod.query_osv_vulnerabilities(
+
+            prev_report = load_existing_scan_report(path)
+            prev_summary = (
+                extract_scan_report_summary(path.with_name(f"{path.name}{SCAN_REPORT_SUFFIX}"))
+                if prev_report is not None
+                else {}
+            )
+            prev_clamav_db = str(
+                prev_summary.get("clamav_db_version") or prov_rec.get("clamav_db_version") or ""
+            )
+            effective_clamav_status = str(
+                prev_summary.get("clamav_status") or prov_rec.get("clamav_status") or "RESCAN_CLEAN"
+            )
+            effective_clamav_db = prev_clamav_db
+
+            # 1. ClamAV DB-version-gated rescan (only re-streams bytes when freshclam DB advances)
+            malware_detected = False
+            if (
+                settings.clamav_rescan_on_db_update
+                and live_clamav_db_version
+                and live_clamav_db_version != prev_clamav_db
+            ):
+                av_ok, av_status = await scanner_mod.scan_with_clamd_instream(
+                    path,
+                    settings.clamav_host,
+                    settings.clamav_port,
+                    required=False,
+                )
+                clamav_rescanned_count += 1
+                effective_clamav_status = av_status
+                effective_clamav_db = live_clamav_db_version
+                append_activity_event(
+                    settings.activity_log_path,
+                    source="remediation",
+                    event="CLAMAV_DB_RESCAN",
+                    ecosystem=eco,
+                    component=component,
+                    version=version,
+                    details=(
+                        f"clamav_db={prev_clamav_db or 'none'}->{live_clamav_db_version} "
+                        f"status={av_status}"
+                    ),
+                )
+                if not av_ok:
+                    malware_detected = True
+
+            # 2. SBOM-driven vulnerability evaluation (OSV batch + optional Trivy SBOM)
+            sbom_path = path.with_name(f"{path.name}.sbom.cdx.json")
+            sbom_purls = extract_sbom_purls(sbom_path) if settings.sbom_drift_scan_enabled else []
+            ran_sbom_osv = False
+            root_osv_checked = False
+            if (
+                mode in {"auto", "osv", "both"}
+                and eco in {"maven", "pypi"}
+                and component
+                and version not in {"", "unknown", "latest"}
+            ):
+                ran_osv, o_cvss, o_ids, o_status = await scanner_mod.query_osv_vulnerabilities(
                     eco, component, version
                 )
+                root_osv_checked = True
+                if ran_osv:
+                    max_cvss = max(max_cvss, o_cvss)
+                    cve_ids = sorted(set(cve_ids + o_ids))
+                    cve_status = o_status
+                    scanner_sources.append("OSV")
+                    for cid in o_ids:
+                        detailed_findings.append(
+                            {
+                                "id": cid,
+                                "aliases": [],
+                                "severity": "CRITICAL" if o_cvss >= 9.0 else "HIGH",
+                                "cvss": o_cvss,
+                                "affected_purl": sbom_purls[0] if sbom_purls else "",
+                                "fixed_versions": [],
+                                "source": "OSV",
+                                "summary": "",
+                            }
+                        )
+
+            batch_purls = sbom_purls[1:] if (root_osv_checked and len(sbom_purls) > 1) else (
+                [] if root_osv_checked else sbom_purls
+            )
+            if mode in {"auto", "osv", "both"} and batch_purls:
+                ran_sbom_osv, b_cvss, b_ids, b_findings, b_status = (
+                    await scanner_mod.query_osv_batch_purls(batch_purls)
+                )
+                if ran_sbom_osv:
+                    max_cvss = max(max_cvss, b_cvss)
+                    cve_ids = sorted(set(cve_ids + b_ids))
+                    detailed_findings.extend(b_findings)
+                    cve_status = b_status if cve_status == "OSV_SKIPPED" else f"{cve_status}+{b_status}"
+                    scanner_sources.append("OSV-SBOM")
+
             if mode in {"trivy", "both"}:
-                _, t_cvss, t_ids, t_status = await scanner_mod.scan_with_trivy(path)
-                if t_cvss > max_cvss:
-                    max_cvss = t_cvss
-                cve_ids = sorted(set(cve_ids + t_ids))
-                cve_status = f"{cve_status}+{t_status}"
+                if settings.sbom_drift_scan_enabled and sbom_path.is_file():
+                    ran_trivy, t_cvss, t_ids, t_findings, t_status = (
+                        await scanner_mod.scan_sbom_with_trivy(sbom_path)
+                    )
+                    if ran_trivy:
+                        max_cvss = max(max_cvss, t_cvss)
+                        cve_ids = sorted(set(cve_ids + t_ids))
+                        detailed_findings.extend(t_findings)
+                        cve_status = f"{cve_status}+{t_status}"
+                        scanner_sources.append("Trivy-SBOM")
+                else:
+                    ran_trivy, t_cvss, t_ids, t_status = await scanner_mod.scan_with_trivy(path)
+                    if ran_trivy:
+                        max_cvss = max(max_cvss, t_cvss)
+                        cve_ids = sorted(set(cve_ids + t_ids))
+                        cve_status = f"{cve_status}+{t_status}"
+                        scanner_sources.append("Trivy")
+
+            # 3. Compute drift and refresh dual-signed CycloneDX 1.6 Scan Report (OCI 1.1 referrer)
+            drift = compute_scan_drift(
+                prev_report,
+                detailed_findings,
+                current_clamav_db_version=effective_clamav_db,
+                current_clamav_status=effective_clamav_status,
+            )
+            if settings.scan_report_enabled and (drift["changed"] or prev_report is None):
+                try:
+                    digests_for_report = compute_digests(path)
+                    sbom_sha = compute_file_sha256(sbom_path) if sbom_path.is_file() else ""
+                    report_doc = build_scan_report_document(
+                        ecosystem=eco,
+                        pkg_name=component,
+                        pkg_version=version,
+                        artifact_rel_path=prov_key,
+                        digests=digests_for_report,
+                        findings=detailed_findings,
+                        max_cvss=max_cvss,
+                        cve_status=(
+                            f"MALWARE_DETECTED ({effective_clamav_status})"
+                            if malware_detected
+                            else (
+                                f"VULNERABLE (max CVSS {max_cvss:.1f} >= {settings.cvss_fail_threshold:.1f}) [{cve_status}]"
+                                if max_cvss >= settings.cvss_fail_threshold
+                                else f"CLEAN (max CVSS {max_cvss:.1f} < {settings.cvss_fail_threshold:.1f}) [{cve_status}]"
+                            )
+                        ),
+                        scanner_sources=scanner_sources or [mode],
+                        clamav_status=effective_clamav_status,
+                        clamav_db_version=effective_clamav_db,
+                        sbom_sha256=sbom_sha,
+                        previous_report=prev_report,
+                        drift=drift,
+                    )
+                    write_and_sign_scan_report(
+                        artifact_path=path,
+                        report_doc=report_doc,
+                        settings=settings,
+                        atomic_in_place=True,
+                    )
+                    drift_updated_count += 1
+                    append_activity_event(
+                        settings.activity_log_path,
+                        source="remediation",
+                        event="SCAN_REPORT_UPDATED",
+                        ecosystem=eco,
+                        component=component,
+                        version=version,
+                        details=(
+                            f"report_v={report_doc['version']} added={len(drift['added_cves'])} "
+                            f"removed={len(drift['removed_cves'])} "
+                            f"sev_changed={len(drift['severity_changed'])} "
+                            f"clamav_db={effective_clamav_db or 'none'}"
+                        ),
+                    )
+                    if drift["added_cves"] or drift["severity_changed"]:
+                        append_activity_event(
+                            settings.activity_log_path,
+                            source="remediation",
+                            event="VULNERABILITY_DRIFT_DETECTED",
+                            ecosystem=eco,
+                            component=component,
+                            version=version,
+                            details=(
+                                f"added={','.join(drift['added_cves']) or 'none'} "
+                                f"removed={','.join(drift['removed_cves']) or 'none'} "
+                                f"max_cvss={max_cvss:.1f}"
+                            ),
+                        )
+                except Exception as exc:
+                    logger.warning(
+                        "[CACHE] Failed updating scan report for %s (%s): %s",
+                        prov_key,
+                        eco,
+                        exc,
+                    )
+
+            # 4. Quarantine immediately if newly signed malware was detected
+            if malware_detected:
+                quarantine_artifact_with_sidecars(
+                    artifact_path=path,
+                    root_dir=root_dir,
+                    quarantine_root=settings.quarantine_dir,
+                    ecosystem=eco,
+                    component=component,
+                    version=version,
+                    max_cvss=10.0,
+                    cve_ids=["MALWARE-CLAMAV"],
+                    cve_status=f"MALWARE_FOUND ({effective_clamav_status}, db={effective_clamav_db})",
+                    superseded_by="",
+                )
+                append_activity_event(
+                    settings.activity_log_path,
+                    source="remediation",
+                    event="QUARANTINED_MALWARE",
+                    ecosystem=eco,
+                    component=component,
+                    version=version,
+                    details=f"clamav={effective_clamav_status} clamav_db={effective_clamav_db}",
+                )
+                quarantined_items.append(
+                    {
+                        "ecosystem": eco,
+                        "component": component,
+                        "version": version,
+                        "max_cvss": 10.0,
+                        "cve_ids": ["MALWARE-CLAMAV"],
+                        "superseded_by": "",
+                    }
+                )
+                return
 
             if max_cvss < settings.cvss_fail_threshold:
                 clean_count += 1
@@ -2915,13 +3204,15 @@ async def remediate_vulnerable_components(
                         sha256=digests.sha256,
                         sha384=digests.sha384,
                         sha512=digests.sha512,
-                        clamav_status=str(prov_rec.get("clamav_status") or "RESCAN_CLEAN"),
+                        clamav_status=effective_clamav_status,
                         cve_status=f"CLEAN (max CVSS {max_cvss:.1f} < {settings.cvss_fail_threshold:.1f}) [{cve_status}]",
                         signature_file=f"{prov_key}.asc",
                         signature_file_mldsa=f"{prov_key}.mldsa65" if path.with_name(f"{path.name}.mldsa65").exists() else "",
                         hmac_key=_get_provenance_hmac_key(settings),
                         max_cvss=max_cvss,
                         cve_ids=cve_ids,
+                        clamav_db_version=effective_clamav_db,
+                        scan_report_file=f"{prov_key}{SCAN_REPORT_SUFFIX}" if settings.scan_report_enabled else "",
                     )
                 return
 
@@ -3007,6 +3298,9 @@ async def remediate_vulnerable_components(
         "ecosystems": sorted(active_ecosystems),
         "scanned": scanned,
         "clean_count": clean_count,
+        "drift_updated_count": drift_updated_count,
+        "clamav_rescanned_count": clamav_rescanned_count,
+        "clamav_db_version": live_clamav_db_version,
         "quarantined_count": len(quarantined_items),
         "upgraded_count": len(upgraded_items),
         "quarantined": quarantined_items,
@@ -3824,10 +4118,12 @@ async def lookup_bom_by_purl(
     bom_type: str = "cbom",
     include_signatures: bool = True,
 ) -> JSONResponse:
-    """Resolve a canonical Package URL (purl) to its signed Trusted OSS CBOM or SBOM."""
+    """Resolve a canonical Package URL (purl) to its signed Trusted OSS CBOM, SBOM, or Scan Report."""
     btype = bom_type.lower().strip()
-    if btype not in ("cbom", "sbom"):
-        raise HTTPException(status_code=400, detail="bom_type must be 'cbom' or 'sbom'")
+    if btype not in ("cbom", "sbom", "scan-report"):
+        raise HTTPException(
+            status_code=400, detail="bom_type must be 'cbom', 'sbom', or 'scan-report'"
+        )
 
     resolved = resolve_purl_to_bom_file(
         trusted_pypi_dir=settings.trusted_pypi_dir,
@@ -3848,7 +4144,24 @@ async def lookup_bom_by_purl(
         include_signatures=include_signatures,
     )
     payload["purl"] = purl
+    if btype == "scan-report":
+        payload["scan_summary"] = extract_scan_report_summary(bom_file)
     return JSONResponse(content=payload)
+
+
+@app.get("/bom/scan-report")
+async def lookup_scan_report_by_purl(
+    purl: str,
+    settings: Annotated[Settings, Depends(get_settings)],
+    include_signatures: bool = True,
+) -> JSONResponse:
+    """Resolve a canonical Package URL (purl) to its latest dual-signed CycloneDX 1.6 Scan Report & drift summary."""
+    return await lookup_bom_by_purl(
+        purl=purl,
+        settings=settings,
+        bom_type="scan-report",
+        include_signatures=include_signatures,
+    )
 
 
 @app.post("/bom/batch")
@@ -3999,7 +4312,11 @@ async def get_oci_referrers(
 
     descriptors: list[dict[str, Any]] = []
     if matched_base is not None:
-        for btype, suffix in (("cbom", ".cbom.cdx.json"), ("sbom", ".sbom.cdx.json")):
+        for btype, suffix in (
+            ("cbom", ".cbom.cdx.json"),
+            ("sbom", ".sbom.cdx.json"),
+            ("scan-report", SCAN_REPORT_SUFFIX),
+        ):
             bom_path = matched_base.with_name(f"{matched_base.name}{suffix}")
             if not bom_path.is_file():
                 continue
@@ -4010,7 +4327,7 @@ async def get_oci_referrers(
             annotations: dict[str, str] = {
                 "org.opencontainers.image.title": f"{btype}.cyclonedx.json",
                 "io.cyclonedx.bomFormat": "CycloneDX",
-                "io.cyclonedx.type": btype,
+                "io.cyclonedx.type": "vex-scan-report" if btype == "scan-report" else btype,
             }
             if btype == "cbom":
                 risk_summary = extract_cbom_risk_summary(bom_path)
@@ -4028,6 +4345,21 @@ async def get_oci_referrers(
                         "trusted-oss.crypto.pqc-adoption": str(risk_summary["pqc_adoption_status"]),
                         "trusted-oss.crypto.compiled-risk": str(risk_summary["compiled_risk"]),
                         "trusted-oss.crypto.coding-risk": str(risk_summary["coding_risk"]),
+                    }
+                )
+            elif btype == "scan-report":
+                sr_summary = extract_scan_report_summary(bom_path)
+                annotations.update(
+                    {
+                        "trusted-oss.scan.version": str(sr_summary["version"]),
+                        "trusted-oss.scan.updated-at": str(sr_summary["updated_at"]),
+                        "trusted-oss.scan.max-cvss": str(sr_summary["max_cvss"]),
+                        "trusted-oss.scan.cve-count": str(sr_summary["cve_count"]),
+                        "trusted-oss.scan.clamav-status": str(sr_summary["clamav_status"]),
+                        "trusted-oss.scan.clamav-db-version": str(sr_summary["clamav_db_version"]),
+                        "trusted-oss.scan.drift-added": str(sr_summary["drift_added"]),
+                        "trusted-oss.scan.drift-removed": str(sr_summary["drift_removed"]),
+                        "trusted-oss.scan.sources": str(sr_summary["scanner_sources"]),
                     }
                 )
             descriptors.append(
@@ -4068,7 +4400,7 @@ async def get_oci_referrer_blob(
         for bom_file in manifests_dir.iterdir():
             if bom_file.is_symlink() or not bom_file.is_file():
                 continue
-            if not bom_file.name.endswith((".cbom.cdx.json", ".sbom.cdx.json")):
+            if not bom_file.name.endswith((".cbom.cdx.json", ".sbom.cdx.json", SCAN_REPORT_SUFFIX)):
                 continue
             if compute_file_sha256(bom_file) == target_hex:
                 return FileResponse(
@@ -4086,10 +4418,13 @@ async def get_oci_referrer_blob(
 # Homebrew on macOS — JSON API Proxy Cache & OCI Bottle Pull-Through Gate
 # ------------------------------------------------------------------------------
 _HOMEBREW_SIDECAR_SUFFIXES = (
+    ".scan-report.cdx.json.asc",
+    ".scan-report.cdx.json.mldsa65",
     ".sbom.cdx.json.asc",
     ".sbom.cdx.json.mldsa65",
     ".cbom.cdx.json.asc",
     ".cbom.cdx.json.mldsa65",
+    ".scan-report.cdx.json",
     ".sbom.cdx.json",
     ".cbom.cdx.json",
     ".mldsa65",

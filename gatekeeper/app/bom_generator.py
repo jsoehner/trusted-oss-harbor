@@ -1120,7 +1120,12 @@ def resolve_purl_to_bom_file(
     namespace = parsed["namespace"]
     name = parsed["name"]
     version = parsed["version"]
-    suffix = ".cbom.cdx.json" if bom_type == "cbom" else ".sbom.cdx.json"
+    suffix_map = {
+        "cbom": ".cbom.cdx.json",
+        "sbom": ".sbom.cdx.json",
+        "scan-report": ".scan-report.cdx.json",
+    }
+    suffix = suffix_map.get(bom_type, ".sbom.cdx.json")
 
     if eco == "pypi":
         try:

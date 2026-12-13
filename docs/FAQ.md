@@ -499,3 +499,14 @@ pi --provider trusted-llama --model trusted/qwen2.5-coder-14b
 
 Every inference request now runs against an immutable, virus-scanned, SBOM-attested, dual-signed model pulled via `oras` from your local Trusted OSS Harbor registry—with zero runtime calls to Hugging Face.
 
+---
+
+## How are cached components kept up to date against newly disclosed CVEs and updated ClamAV virus signatures?
+
+Harbor natively updates its Trivy database for OCI images stored in Harbor's internal DB, but does **not** perform SBOM-based drift tracking, non-OCI scanning, ClamAV virus rescanning, or signed OCI 1.1 scan report referrer updates. Gatekeeper handles this directly ([ADR 0018](adr/0018-sbom-driven-vulnerability-drift-and-oci-scan-report-referrers.md)):
+
+1. **Generate SBOM once, track CVE drift continuously**: During scheduled sweeps (`CVE_RESCAN_INTERVAL_SECONDS=3600`), Gatekeeper reads each cached component's `.sbom.cdx.json`, batches its canonical PURLs against **OSV.dev / NVD** (and optional `trivy sbom`), and computes a structured drift delta (`added_cves`, `removed_cves`, `severity_changed`, `new_fixes_available`).
+2. **ClamAV DB-version-gated malware rescanning**: Gatekeeper queries `clamd` via `zVERSION` and only re-streams cached artifacts when `freshclam` advances the live virus signature database revision. Any artifact newly flagged as malware is immediately quarantined (`QUARANTINED_MALWARE`).
+3. **Dual-signed OCI 1.1 Scan Report Referrers**: Whenever findings or ClamAV DB versions change (and never on no-op sweeps), Gatekeeper bumps the version of `<artifact>.scan-report.cdx.json`, re-signs it with **GPG (`.asc`)** and **ML-DSA-65 (`.mldsa65`)**, and serves the updated content-addressed digest via `/v2/{namespace}/{repo}/referrers/{digest}` (with `trusted-oss.scan.*` annotations) and `GET /bom/scan-report?purl=...`.
+
+

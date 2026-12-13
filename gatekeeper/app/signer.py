@@ -296,6 +296,8 @@ def append_provenance_record(
     cbom_sha256: str = "",
     cbom_asset_count: int = 0,
     cbom_scan_status: str = "",
+    clamav_db_version: str = "",
+    scan_report_file: str = "",
 ) -> dict[str, Any]:
     """Append an immutable provenance record to provenance.jsonl."""
     provenance_log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -308,6 +310,7 @@ def append_provenance_record(
         "sha384": sha384,
         "sha512": sha512,
         "clamav_status": clamav_status,
+        "clamav_db_version": clamav_db_version,
         "cve_status": cve_status,
         "max_cvss": max_cvss,
         "cve_ids": list(cve_ids or []),
@@ -318,6 +321,7 @@ def append_provenance_record(
         "cbom_sha256": cbom_sha256,
         "cbom_asset_count": cbom_asset_count,
         "cbom_scan_status": cbom_scan_status,
+        "scan_report_file": scan_report_file,
         "pqc_status": "POST-QUANTUM READY" if signature_file_mldsa else "CLASSICAL",
         "attestation_hmac": hmac.new(
             resolved_key,
