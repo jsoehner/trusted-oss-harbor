@@ -191,6 +191,56 @@ python3 scripts/catalog_frontend.py --url http://oss.jsigroup.local:8080 --advis
 
 ---
 
+## Scan Report Reassessment Cadence, Sidecar Replacement & Instant Cache Reads
+
+![Trusted OSS Scan Report Lifecycle: Acquisition, Hourly Reassessment & Instant Cache Reads](docs/images/trusted-oss-scan-report-lifecycle-cadence.png)
+
+When a component is first acquired (`T=0`), Gatekeeper scans it, writes the **immutable artifact**, `.sbom.cdx.json`, `.cbom.cdx.json`, and initial `.scan-report.cdx.json` (`v1`), and dual-signs every file with **GPG (`.asc`)** and **ML-DSA-65 (`.mldsa65`)** ([ADR 0018](docs/adr/0018-sbom-driven-vulnerability-drift-and-oci-scan-report-referrers.md)). On subsequent hourly sweeps (`CVE_RESCAN_INTERVAL_SECONDS=3600`), the artifact and SBOM/CBOM layers are **never mutated or re-unpacked**—only the detached `.scan-report.cdx.json` sidecar is atomically replaced (`v1 → v2`) and re-signed when CVE findings drift or `freshclam` advances the ClamAV virus DB revision:
+
+| Cache Object | Created At | Reassessed / Updated | Mutability Behavior | How Future Downloads Read It |
+| :--- | :--- | :--- | :--- | :--- |
+| **Artifact Blob** (`.whl`, `.jar`, OCI layer, bottle) | **T=0** (first pull) | Never mutated | **Immutable** (quarantined & removed if CVSS ≥ 7.0 or malware) | Served directly from local ZFS/disk cache (`<10ms`) |
+| **`.sbom.cdx.json` & `.cbom.cdx.json`** (`+.asc`, `+.mldsa65`) | **T=0** (first pull) | Never re-unpacked | **Immutable** (content-addressed OCI 1.1 Referrers) | `/v2/.../referrers/<digest>` & `GET /bom/lookup` |
+| **`.scan-report.cdx.json`** (`+.asc`, `+.mldsa65`) | **T=0** (`v1`) | **Every 1 hour** (`CVE_RESCAN_INTERVAL_SECONDS=3600`) | **NO-OP** if unchanged; **atomically replaced** (`v1 → v2`) & re-signed on CVE drift or ClamAV DB bump | Instant cache hit via `/v2/.../referrers/<digest>` (`trusted-oss.scan.*`) & `GET /bom/scan-report?purl=...` |
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant Client as Developer / CI Runner
+    participant Frontend as Gatekeeper Frontend / Cache
+    participant Engine as Engine Worker + Scanner
+    participant Feeds as OSV.dev / NVD / ClamAV DB
+
+    rect rgb(15, 23, 42)
+        Note over Client,Feeds: T=0 — Initial Component Acquisition (Once)
+        Client->>Frontend: Pull component (pip / mvn / brew / docker)
+        Frontend->>Engine: Scan artifact (ClamAV + Trivy/OSV) + generate SBOM/CBOM + Scan Report v1
+        Engine->>Frontend: Store immutable Artifact + SBOM + CBOM + signed Scan Report v1 (.asc + .mldsa65)
+        Frontend-->>Client: 200 OK (verified artifact + OCI 1.1 Referrers)
+    end
+
+    rect rgb(30, 41, 59)
+        Note over Engine,Feeds: Every 1 Hour (CVE_RESCAN_INTERVAL_SECONDS=3600) — Zero Re-Unpacking
+        Engine->>Feeds: Batch cached SBOM PURLs -> OSV/NVD + check ClamAV zVERSION
+        alt No CVE Drift & Same ClamAV DB
+            Note over Engine,Frontend: NO-OP — Zero digest churn; existing signed v1 scan report kept
+        else CVE Drift (CVSS < 7.0) or ClamAV DB Rev Incremented
+            Engine->>Frontend: Atomically replace .scan-report.cdx.json (v1 -> v2) + re-sign (.asc + .mldsa65)
+            Note over Frontend: Artifact blob, SBOM & CBOM remain 100% UNTOUCHED
+        else CVSS >= 7.0 or Malware Detected
+            Engine->>Frontend: Move artifact & sidecars to Quarantine (HTTP 451) + trigger Phase-2 clean upgrade
+        end
+    end
+
+    rect rgb(6, 78, 59)
+        Note over Client,Frontend: Future Downloads — Instant (<10ms) Zero-Rescan Read
+        Client->>Frontend: Pull component or query /v2/.../referrers/<digest> / GET /bom/scan-report
+        Frontend-->>Client: Instant Cache Hit — Immutable Artifact + Latest Signed Scan Report v2 & Annotations
+    end
+```
+
+---
+
 ## Security Capabilities & Pluggable Service Map
 
 Every security control in `trusted-oss-harbor` is decoupled behind standard protocols (HTTPS/mTLS, TCP `INSTREAM`, OSV/Trivy JSON, OpenPGP/ML-DSA-65, CycloneDX 1.6, OCI 1.1 Referrers, Redis/Valkey Streams, OAuth2/SMTP) so teams can substitute existing enterprise tools or team-managed services without redesigning the supply chain flow:
