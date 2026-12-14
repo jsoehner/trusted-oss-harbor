@@ -686,4 +686,117 @@ async def test_concurrent_remediation_does_not_cross_recommend_vulnerable_siblin
     assert all(rec["superseded_by"] == "" for rec in persisted)
 
 
+def test_customized_http_451_for_quarantined_component_with_and_without_clean_upgrade(
+    tmp_path: Path,
+) -> None:
+    """Quarantined downloads return a rich HTTP 451 with posture, RFC 7725 Link headers, and clean upgrade URL."""
+    from fastapi.testclient import TestClient
+
+    from app.config import Settings
+    from app.main import app
+
+    settings = Settings(
+        OSS_DATA_ROOT=tmp_path,
+        CLAMAV_REQUIRED=False,
+        CVE_SCANNER_MODE="none",
+        CVSS_FAIL_THRESHOLD=7.0,
+        CVE_RESCAN_INTERVAL_SECONDS=0,
+    )
+
+    q_dir = settings.quarantine_dir / "cve-quarantined" / "pypi" / "starlette"
+    q_dir.mkdir(parents=True, exist_ok=True)
+    for ver in ("1.9.0", "1.10.0"):
+        (q_dir / f"starlette-{ver}-py3-none-any.whl.quarantine.json").write_text(
+            json.dumps(
+                {
+                    "ecosystem": "pypi",
+                    "component": "starlette",
+                    "version": ver,
+                    "artifact": f"starlette/starlette-{ver}-py3-none-any.whl",
+                    "status": "QUARANTINED",
+                    "max_cvss": 7.5,
+                    "cve_ids": ["GHSA-3w57-8xmc-8v26", "GHSA-82r6-8w77-94w6"],
+                    "cve_status": "VULNERABLE",
+                    "quarantined_at": "2026-12-14T08:00:00+00:00",
+                    "superseded_by": "1.10.0" if ver == "1.9.0" else "1.9.0",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    app.state.settings = settings
+    client = TestClient(app)
+
+    r_none = client.get("/pypi/trusted/packages/starlette/starlette-1.9.0-py3-none-any.whl")
+    assert r_none.status_code == 451
+    body_none = r_none.json()
+    assert body_none["error"] == "unavailable_for_security_policy"
+    assert body_none["posture"]["status"] == "QUARANTINED"
+    assert body_none["posture"]["severity"] == "HIGH"
+    assert body_none["posture"]["max_cvss"] == 7.5
+    assert "GHSA-3w57-8xmc-8v26" in body_none["posture"]["cve_ids"]
+    assert body_none["upgrade"]["available_in_cache"] is False
+    assert body_none["upgrade"]["newest_clean_version"] is None
+    assert r_none.headers["X-Gatekeeper-Policy-Status"] == "QUARANTINED"
+    assert 'rel="blocked-by"' in r_none.headers["Link"]
+    assert 'rel="successor-version"' not in r_none.headers["Link"]
+
+    clean_pkg_dir = settings.trusted_pypi_dir / "starlette"
+    clean_pkg_dir.mkdir(parents=True, exist_ok=True)
+    (clean_pkg_dir / "starlette-1.11.0-py3-none-any.whl").write_bytes(b"clean-wheel")
+
+    r_json = client.get("/pypi/trusted/packages/starlette/starlette-1.9.0-py3-none-any.whl")
+    assert r_json.status_code == 451
+    body = r_json.json()
+    assert body["upgrade"]["available_in_cache"] is True
+    assert body["upgrade"]["newest_clean_version"] == "1.11.0"
+    assert body["upgrade"]["download_url"].endswith(
+        "/pypi/trusted/packages/starlette/starlette-1.11.0-py3-none-any.whl"
+    )
+    assert body["links"]["newest_clean_version"] == body["upgrade"]["download_url"]
+    assert r_json.headers["X-Gatekeeper-Newest-Clean-Version"] == "1.11.0"
+    assert 'rel="successor-version"' in r_json.headers["Link"]
+
+    r_html = client.get(
+        "/pypi/trusted/packages/starlette/starlette-1.9.0-py3-none-any.whl",
+        headers={"Accept": "text/html"},
+    )
+    assert r_html.status_code == 451
+    assert "text/html" in r_html.headers["content-type"]
+    assert "HTTP 451" in r_html.text
+    assert "GHSA-3w57-8xmc-8v26" in r_html.text
+    assert "/pypi/trusted/packages/starlette/starlette-1.11.0-py3-none-any.whl" in r_html.text
+
+    mq_dir = settings.quarantine_dir / "cve-quarantined" / "maven" / "org" / "example" / "demo" / "1.0.0"
+    mq_dir.mkdir(parents=True, exist_ok=True)
+    (mq_dir / "demo-1.0.0.jar.quarantine.json").write_text(
+        json.dumps(
+            {
+                "ecosystem": "maven",
+                "component": "org.example:demo",
+                "version": "1.0.0",
+                "artifact": "org/example/demo/1.0.0/demo-1.0.0.jar",
+                "status": "QUARANTINED",
+                "max_cvss": 9.8,
+                "cve_ids": ["CVE-2026-9999"],
+                "cve_status": "VULNERABLE",
+                "quarantined_at": "2026-12-14T08:00:00+00:00",
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_clean = settings.trusted_maven_dir / "org" / "example" / "demo" / "1.2.0"
+    m_clean.mkdir(parents=True, exist_ok=True)
+    (m_clean / "demo-1.2.0.jar").write_bytes(b"clean-jar")
+
+    r_maven = client.get("/maven/trusted/org/example/demo/1.0.0/demo-1.0.0.jar")
+    assert r_maven.status_code == 451
+    m_body = r_maven.json()
+    assert m_body["posture"]["severity"] == "CRITICAL"
+    assert m_body["upgrade"]["newest_clean_version"] == "1.2.0"
+    assert m_body["upgrade"]["download_url"].endswith(
+        "/maven/trusted/org/example/demo/1.2.0/demo-1.2.0.jar"
+    )
+
+
 

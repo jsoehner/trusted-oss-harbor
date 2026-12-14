@@ -79,6 +79,11 @@ from app.virtual_repo import (
     render_virtual_pep503_index,
     select_preferred_distribution,
 )
+from app.policy_errors import (
+    PolicyBlockedError,
+    build_451_response,
+    lookup_quarantined_artifact,
+)
 from app.remediation import (
     build_cache_retention_report,
     fetch_upstream_maven_versions,
@@ -687,6 +692,59 @@ async def _track_pull_traffic_middleware(request: Request, call_next):
             request.app.state.last_pull_traffic_ts = time.monotonic()
 
 
+@app.exception_handler(PolicyBlockedError)
+async def _handle_policy_blocked_451(
+    request: Request, exc: PolicyBlockedError
+) -> Response:
+    settings = get_settings(request)
+    return build_451_response(request, exc, settings)
+
+
+def _raise_if_quarantined(
+    settings: Settings,
+    ecosystem: str,
+    rel_path: str,
+    cache_namespace: str = "",
+) -> None:
+    """If the requested artifact was quarantined, immediately raise a rich HTTP 451."""
+    q = lookup_quarantined_artifact(settings, ecosystem, rel_path)
+    if not q:
+        return
+    comp = str(q.get("component") or "").strip()
+    ver = str(q.get("version") or "").strip()
+    if not comp or not ver:
+        extracted_comp, extracted_ver = extract_package_coordinates(ecosystem, rel_path)
+        comp = comp or extracted_comp
+        ver = ver or extracted_ver
+    max_cvss = float(q.get("max_cvss", 0.0) or 0.0)
+    cve_ids = [str(c).strip() for c in (q.get("cve_ids") or []) if str(c).strip()]
+    cve_status = str(q.get("cve_status") or "QUARANTINED")
+    if "MALWARE" in cve_status.upper() or "MALWARE-CLAMAV" in cve_ids:
+        reason = f"Artifact quarantined due to malware detection ({cve_status})"
+        clamav_status = cve_status
+    else:
+        reason = (
+            f"Artifact quarantined by security policy (max CVSS {max_cvss:.1f} >= "
+            f"{settings.cvss_fail_threshold:.1f})"
+        )
+        clamav_status = "OK"
+    raise PolicyBlockedError(
+        ecosystem=ecosystem,
+        component=comp,
+        version=ver,
+        artifact=str(q.get("artifact") or rel_path),
+        reason=reason,
+        policy_status="QUARANTINED",
+        max_cvss=max_cvss,
+        cvss_threshold=settings.cvss_fail_threshold,
+        cve_ids=cve_ids,
+        cve_status=cve_status,
+        clamav_status=clamav_status,
+        quarantined_at=str(q.get("quarantined_at") or ""),
+        cache_namespace=cache_namespace,
+    )
+
+
 class DiscoverRequest(BaseModel):
     """Optional parameters for dynamic project component discovery."""
 
@@ -867,7 +925,20 @@ async def quarantine_scan_sign_and_promote(
             ",".join(verdict.cve_ids) if verdict.cve_ids else "none",
             verdict.reason,
         )
-        raise HTTPException(status_code=451, detail=verdict.reason)
+        raise PolicyBlockedError(
+            ecosystem=ecosystem,
+            component=pkg_name,
+            version=pkg_version or "unknown",
+            artifact=artifact_rel_path,
+            reason=verdict.reason,
+            policy_status="BLOCKED",
+            max_cvss=verdict.max_cvss,
+            cvss_threshold=settings.cvss_fail_threshold,
+            cve_ids=verdict.cve_ids,
+            cve_status=verdict.cve_status,
+            clamav_status=verdict.clamav_status,
+            cache_namespace=artifact_rel_path.split("/", 1)[0] if ecosystem == "oci" and "/" in artifact_rel_path else "",
+        )
 
     try:
         sig_file = sign_artifact_detached_gpg(
@@ -1747,6 +1818,11 @@ async def get_chainguard_cached_manifest(
             base_ref = reference[: -len(suffix)]
             break
 
+    if not requested_file.exists():
+        _raise_if_quarantined(
+            settings, "oci", f"{repo_path}/manifests/{base_ref}", cache_namespace="chainguard-cache"
+        )
+
     base_file, cache_status = await ensure_oci_manifest_cached(
         repo_path=repo_path, base_ref=base_ref, settings=settings
     )
@@ -1830,6 +1906,14 @@ async def get_virtual_oci_manifest(
         if reference.endswith(suffix):
             base_ref = reference[: -len(suffix)]
             break
+
+    if not requested_file.exists():
+        _raise_if_quarantined(
+            settings,
+            "oci",
+            f"{normalized_repo_path}/manifests/{base_ref}",
+            cache_namespace=registry_alias,
+        )
 
     base_file, cache_status = await ensure_oci_manifest_cached(
         repo_path=normalized_repo_path,
@@ -3795,6 +3879,9 @@ async def _serve_maven_artifact(
             base_rel_path = artifact_path[: -len(suffix)]
             break
 
+    if not requested_file.exists():
+        _raise_if_quarantined(settings, "maven", base_rel_path)
+
     base_file, cache_status = await ensure_maven_artifact_cached(
         base_rel_path, settings, app_instance=request.app
     )
@@ -3913,6 +4000,9 @@ async def _serve_pypi_package_file(
         if filename.endswith(suffix):
             base_filename = filename[: -len(suffix)]
             break
+
+    if not requested_file.exists():
+        _raise_if_quarantined(settings, "pypi", f"{norm_pkg}/{base_filename}")
 
     base_file, cache_status = await ensure_pypi_artifact_cached(
         norm_pkg=norm_pkg,

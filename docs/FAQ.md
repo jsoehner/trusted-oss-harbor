@@ -514,6 +514,17 @@ Harbor natively updates its Trivy database for OCI images stored in Harbor's int
 
 ---
 
+## How often is an updated scan report provided, and why do I **only** need to re-pull the scan report (not the component) to see CVE posture changes?
+
+Gatekeeper reassesses every cached component's vulnerability posture **every 1 hour** (`CVE_RESCAN_INTERVAL_SECONDS=3600`, or on-demand via `POST /catalog/remediate`) by batch-querying the component's immutable `.sbom.cdx.json` PURLs against **OSV.dev / NVD / Trivy SBOM** and checking ClamAV's live `zVERSION` database revision.
+
+- **When nothing changed**: The sweep is a **NO-OP**—zero files are rewritten and the existing signed `.scan-report.cdx.json` digest stays identical.
+- **When CVEs or ClamAV signatures change**: Gatekeeper atomically replaces **only** `<artifact>.scan-report.cdx.json` (`v1 → v2`), re-signs it with **GPG (`.asc`)** and **ML-DSA-65 (`.mldsa65`)**, and updates the OCI 1.1 Referrer index (`/v2/{ns}/{repo}/referrers/{digest}`).
+
+Because the underlying software artifact, `.sbom.cdx.json`, and `.cbom.cdx.json` are **cryptographically immutable**, their contents never change when a new CVE is disclosed. Therefore, CI/CD gates, security dashboards, and developers **only** need to re-fetch the tiny, detached `.scan-report.cdx.json` referrer (`GET /bom/scan-report?purl=...` or `oras discover`) whenever they want the latest vulnerability posture—getting an instant `<10ms` cache hit with fresh dual-signed proof without ever re-downloading the artifact, SBOM, or CBOM. If a newly disclosed CVE crosses the policy threshold (`CVSS >= 7.0`) or malware is detected, the artifact is quarantined and any download attempt immediately returns a **customized `HTTP 451`** containing the security posture, advisory links, and a direct link (`Link: <...>; rel="successor-version"`) to the newest `CLEAN` version available in the cache.
+
+---
+
 ## Why did multiple quarantined versions of a package share identical GHSAs, and how are circular digest recommendations prevented?
 
 When a vulnerability resides in a **transitive dependency** (for example, `anyio < 4.14.2` pulled in via broad version ranges by both `pypi:starlette@1.9.0` and `pypi:starlette@1.10.0`), every cached version of the parent package inherits the same advisories until the transitive dependency is upgraded or pinned. Per [ADR 0019](adr/0019-two-phase-remediation-and-clean-only-digest-recommendations.md), Gatekeeper prevents circular upgrade recommendations (`1.9.0 <-> 1.10.0`) at two layers:
