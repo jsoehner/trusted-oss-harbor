@@ -20,7 +20,7 @@ import uuid
 
 import httpx
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, UploadFile, File
-from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
 from pydantic import BaseModel
 
 from app.activity import append_activity_event, read_activity_events

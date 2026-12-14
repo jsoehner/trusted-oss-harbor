@@ -22,7 +22,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Validate .github/dependabot.yml
-        uses: jsoehner/jsi-depend-manager@6acdbd2da492ee0c96197b2896c90d0fe1cc43a0 # v1.2.1
+        uses: jsoehner/jsi-depend-manager@d2d94fc1188b2d901cbe162ec2ba17ea80a87184 # v1.2.2
         with:
           mode: validate
           config-path: .github/dependabot.yml
@@ -37,7 +37,7 @@ jobs:
       security-events: read
     steps:
       - name: Severity-tiered Dependabot alert check
-        uses: jsoehner/jsi-depend-manager@6acdbd2da492ee0c96197b2896c90d0fe1cc43a0 # v1.2.1
+        uses: jsoehner/jsi-depend-manager@d2d94fc1188b2d901cbe162ec2ba17ea80a87184 # v1.2.2
         with:
           mode: alert-gate
           fail-on-critical-high: 'false'
@@ -54,8 +54,23 @@ jobs:
       contents: write
       pull-requests: write
     steps:
+      - name: Check whether base branch supports GitHub auto-merge
+        id: branch-protection
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          if gh api "repos/${REPO}/branches/${BASE_REF}/protection" >/dev/null 2>&1; then
+            echo "protected=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "protected=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Branch '${BASE_REF}' has no branch protection ruleset; skipping gh pr merge --auto (enablePullRequestAutoMerge requires branch protection)."
+          fi
+
       - name: Hardened Dependabot PR auto-merge & security guidance
-        uses: jsoehner/jsi-depend-manager@6acdbd2da492ee0c96197b2896c90d0fe1cc43a0 # v1.2.1
+        if: steps.branch-protection.outputs.protected == 'true'
+        uses: jsoehner/jsi-depend-manager@d2d94fc1188b2d901cbe162ec2ba17ea80a87184 # v1.2.2
         with:
           mode: auto-merge
           github-token: ${{ secrets.GITHUB_TOKEN }}
