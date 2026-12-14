@@ -1198,8 +1198,15 @@ def resolve_purl_to_bom_file(
 
     if eco in ("brew", "homebrew") and trusted_homebrew_bottles_dir is not None:
         formula_sub = f"{namespace}/{name}" if namespace else name
+        versioned_formula_sub = f"{formula_sub}@{version}" if version else ""
         search_roots: list[Path] = []
-        for candidate_rel in (formula_sub, f"v2/homebrew/core/{formula_sub}"):
+        candidate_rels = [formula_sub, f"v2/homebrew/core/{formula_sub}"]
+        if versioned_formula_sub:
+            candidate_rels = [
+                versioned_formula_sub,
+                f"v2/homebrew/core/{versioned_formula_sub}",
+            ] + candidate_rels
+        for candidate_rel in candidate_rels:
             try:
                 cdir = resolve_safe_relative_path(trusted_homebrew_bottles_dir, candidate_rel)
             except ValueError:
@@ -1218,6 +1225,9 @@ def resolve_purl_to_bom_file(
                 if base_file.is_symlink() or not base_file.is_file():
                     continue
                 rel_str = base_file.relative_to(trusted_homebrew_bottles_dir).as_posix()
+                if versioned_formula_sub and versioned_formula_sub in rel_str:
+                    candidates_brew.append((base_file, bom_file))
+                    continue
                 if formula_sub not in rel_str:
                     continue
                 if version:
