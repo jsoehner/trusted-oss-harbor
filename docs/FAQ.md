@@ -532,4 +532,24 @@ When a vulnerability resides in a **transitive dependency** (for example, `anyio
 1. **Two-phase remediation**: `remediate_vulnerable_components()` quarantines all newly vulnerable artifacts across the sweep *before* invoking `_try_upgrade_component()` with an exclusion set of all quarantined/vulnerable versions, eliminating concurrent cache-hit cross-recommendations.
 2. **CLEAN-only digest & advisory filtering**: Both the Daily Digest (`gatekeeper/app/notifications.py`) and the Advisories feed (`gatekeeper/app/advisories.py`) validate every `superseded_by` candidate against the current snapshot's `CLEAN` set and exclude all quarantined/non-`CLEAN` versions—displaying `None cached yet` instead of recommending another vulnerable version.
 
+---
+
+## Why can a single-container TrueNAS (Celeron) appliance spike CPU/RAM, and how is it tuned differently from Kubernetes?
+
+In Kubernetes (`trusted-oss-k8s`), `oss-frontend`, `oss-engine`, `clamav`, and `oss-bus` run as separate pods that scale independently. On a single-container NAS appliance (`config/truenas/docker-compose.yml`), all four daemons (`clamd`, `freshclam`, `uvicorn`, and `nginx`) share one container and a low-core-count NAS CPU. Per [ADR 0020](adr/0020-single-container-nas-pacing-and-clamav-rescan-budgeting.md), `trusted-oss-harbor` prevents resource spikes through four controls:
+
+1. **O(N) Idle Backfill & Deferred-Report ClamAV Skip**: `backfill_missing_scan_reports()` loads `provenance.jsonl` once per batch and targets only the discovered missing artifacts directly (no repeated directory walks), while hourly sweeps skip ClamAV DB rescans on pre-upgrade artifacts deferred to idle backfill.
+2. **Budgeted ClamAV DB Rescans (`CLAMAV_RESCAN_MAX_PER_SWEEP`)**: When `freshclam` updates virus signatures, Gatekeeper trickles rescans across sweeps (e.g., `25` per sweep on TrueNAS) instead of re-streaming 100% of cached artifacts at once.
+3. **Half-RAM ClamAV Reloads & Calmer Cadence**: `config/clamav/clamd.conf` sets `ConcurrentDatabaseReload no` (cutting reload RAM from ~2.6 GB to ~1.3 GB) and `MaxThreads 4`, while `config/clamav/freshclam.conf` checks every 6 hours (`Checks 4`).
+4. **Non-Blocking Event Loop & Compose Limits**: Archive inspection (`inspect_archive_safety`), SHA hashing, and dual GPG/ML-DSA-65 signing run in worker threads (`asyncio.to_thread`), and `config/truenas/docker-compose.yml` enforces `cpus: "1.5"`, `memory: 2560M`, and `RESCAN_CONCURRENCY=1` / `RESCAN_ITEM_DELAY_SECONDS=0.5`.
+
+```mermaid
+flowchart LR
+    FC["freshclam (Checks 4 / 6h)"] -->|"Reload (ConcurrentDatabaseReload no)"| CL["clamd (MaxThreads 4, ~1.3 GB)"]
+    SW["Sweep (6h) / Idle Backfill (O(N))"] -->|"Budget <= 25/sweep"| TH["Worker Thread (Archive + SHA + GPG/ML-DSA)"]
+    TH -->|"INSTREAM"| CL
+    TH -->|"Paced (0.5s-1.5s)"| ZFS["TrueNAS ZFS (/data)"]
+```
+
+
 

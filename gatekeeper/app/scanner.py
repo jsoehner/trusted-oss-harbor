@@ -171,7 +171,7 @@ async def scan_with_clamd_instream(
     file_path: Path, host: str, port: int, required: bool = True
 ) -> tuple[bool, str]:
     """Stream artifact over TCP INSTREAM protocol to clamd daemon."""
-    safe_archive, archive_msg = inspect_archive_safety(file_path)
+    safe_archive, archive_msg = await asyncio.to_thread(inspect_archive_safety, file_path)
     if not safe_archive:
         return False, archive_msg
 

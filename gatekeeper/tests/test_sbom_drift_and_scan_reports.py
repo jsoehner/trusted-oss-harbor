@@ -512,3 +512,86 @@ async def test_idle_backfill_yields_to_live_traffic_and_prioritizes_oci_first(
     assert v1["scan_reports_present"] == 2
     assert v1["scan_reports_missing"] == 0
     assert v1["scan_report_coverage_pct"] == 100.0
+
+
+@pytest.mark.asyncio
+async def test_clamav_rescan_budget_and_deferred_missing_report_skip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    settings = _make_test_settings(tmp_path)
+    import app.scanner as scanner_mod
+
+    state = {"db": "27540", "clamd_calls": 0}
+
+    async def _fake_clamd_ok(file_path, host, port, required=True):
+        state["clamd_calls"] += 1
+        return True, "CLAMD_OK"
+
+    async def _fake_clamd_ver(host, port, timeout=5.0):
+        return True, state["db"], f"ClamAV 1.4.2/{state['db']}/2026"
+
+    async def _fake_osv_batch_clean(purls, chunk_size=100):
+        return True, 0.0, [], [], "OSV_BATCH_OK"
+
+    async def _fake_osv_single(eco, name, ver):
+        return True, 0.0, [], "OSV_OK"
+
+    monkeypatch.setattr(scanner_mod, "scan_with_clamd_instream", _fake_clamd_ok)
+    monkeypatch.setattr(scanner_mod, "query_clamd_version", _fake_clamd_ver)
+    monkeypatch.setattr(scanner_mod, "query_osv_batch_purls", _fake_osv_batch_clean)
+    monkeypatch.setattr(scanner_mod, "query_osv_vulnerabilities", _fake_osv_single)
+
+    # 1. Promote two wheels with scan reports at DB 27540
+    for pkg in ("budgeta", "budgetb"):
+        whl_src = _make_wheel(tmp_path / f"{pkg}-1.0.0-py3-none-any.whl", pkg, version="1.0.0")
+        dest_whl = settings.trusted_pypi_dir / pkg / f"{pkg}-1.0.0-py3-none-any.whl"
+        await quarantine_scan_sign_and_promote(
+            staged_file=whl_src,
+            dest_file=dest_whl,
+            ecosystem="pypi",
+            artifact_rel_path=f"{pkg}/{pkg}-1.0.0-py3-none-any.whl",
+            settings=settings,
+        )
+
+    # 2. Promote one pre-upgrade wheel WITHOUT a scan report
+    settings.scan_report_enabled = False
+    whl_pre = _make_wheel(tmp_path / "preupg-1.0.0-py3-none-any.whl", "preupg", version="1.0.0")
+    dest_pre = settings.trusted_pypi_dir / "preupg" / "preupg-1.0.0-py3-none-any.whl"
+    await quarantine_scan_sign_and_promote(
+        staged_file=whl_pre,
+        dest_file=dest_pre,
+        ecosystem="pypi",
+        artifact_rel_path="preupg/preupg-1.0.0-py3-none-any.whl",
+        settings=settings,
+    )
+    settings.scan_report_enabled = True
+
+    # Bump ClamAV DB to 27541 and cap rescans to 1 per sweep
+    state["db"] = "27541"
+    state["clamd_calls"] = 0
+    settings.clamav_rescan_max_per_sweep = 1
+    settings.rescan_concurrency = 1
+
+    # Sweep 1 with defer_missing_reports=True:
+    # - preupg (no report) MUST NOT be rescanned by ClamAV in the hourly sweep
+    # - budgeta is rescanned (1), budgetb is deferred (1)
+    res1 = await remediate_vulnerable_components(
+        settings=settings,
+        app_instance=app,
+        ecosystems={"pypi"},
+        defer_missing_reports=True,
+    )
+    assert res1["clamav_rescanned_count"] == 1
+    assert res1["clamav_rescan_deferred_count"] == 1
+    assert state["clamd_calls"] == 1
+
+    # Sweep 2 catches up on budgetb without touching budgeta or preupg
+    res2 = await remediate_vulnerable_components(
+        settings=settings,
+        app_instance=app,
+        ecosystems={"pypi"},
+        defer_missing_reports=True,
+    )
+    assert res2["clamav_rescanned_count"] == 1
+    assert res2["clamav_rescan_deferred_count"] == 0
+    assert state["clamd_calls"] == 2

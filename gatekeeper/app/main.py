@@ -598,8 +598,12 @@ async def _idle_scan_report_backfill_loop(app_instance: FastAPI) -> None:
                             f"yielded={summary['yielded_for_traffic']}"
                         ),
                     )
-                if summary.get("remaining_missing", 0) == 0:
-                    # All cached artifacts have scan reports; check infrequently
+                if summary.get("remaining_missing", 0) == 0 or (
+                    summary.get("processed", 0) > 0
+                    and summary.get("created", 0) == 0
+                    and summary.get("quarantined", 0) == 0
+                ):
+                    # All cached artifacts have scan reports (or no progress was made); back off
                     await asyncio.sleep(max(300.0, poll_seconds))
                     continue
         except asyncio.CancelledError:
@@ -3092,18 +3096,38 @@ async def remediate_vulnerable_components(
     concurrency: int | None = None,
     only_unscanned: bool = False,
     defer_missing_reports: bool = False,
+    explicit_targets: list[tuple[str, Path, Path, str, str, str]] | None = None,
+    prov_index_override: dict[str, dict[str, Any]] | None = None,
+    item_delay_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Rescan cached artifacts via SBOM PURL drift + ClamAV DB-version checks, refresh OCI 1.1 scan reports, and quarantine/upgrade vulnerable versions."""
     import app.scanner as scanner_mod
 
     active_ecosystems = ecosystems or {"oci", "maven", "pypi", "homebrew"}
     c_filters = comp_filters or []
-    prov_index = _load_latest_provenance_map(settings.provenance_log_path)
-    sem = asyncio.Semaphore(max(1, concurrency or settings.warmup_concurrency))
+    prov_index = (
+        prov_index_override
+        if prov_index_override is not None
+        else _load_latest_provenance_map(settings.provenance_log_path)
+    )
+    effective_concurrency = max(
+        1, concurrency or settings.rescan_concurrency or settings.warmup_concurrency
+    )
+    effective_item_delay = max(
+        0.0,
+        float(
+            item_delay_seconds
+            if item_delay_seconds is not None
+            else settings.rescan_item_delay_seconds
+        ),
+    )
+    sem = asyncio.Semaphore(effective_concurrency)
     scanned = 0
     clean_count = 0
     drift_updated_count = 0
     clamav_rescanned_count = 0
+    clamav_rescan_deferred_count = 0
+    clamav_rescan_budget = max(0, int(settings.clamav_rescan_max_per_sweep or 0))
     quarantined_items: list[dict[str, Any]] = []
     upgraded_items: list[dict[str, Any]] = []
     failed_upgrades: list[dict[str, Any]] = []
@@ -3119,40 +3143,43 @@ async def remediate_vulnerable_components(
             live_clamav_db_version = av_db_ver
 
     targets: list[tuple[str, Path, Path, str, str, str]] = []
-    if "oci" in active_ecosystems:
-        registry_root = settings.oss_data_root / "harbor" / "registry"
-        if registry_root.is_dir():
-            for ns_dir in sorted(registry_root.iterdir()):
-                if not ns_dir.is_dir() or ns_dir.is_symlink():
-                    continue
-                for path in sorted(ns_dir.rglob("*")):
-                    if (
-                        not path.is_file()
-                        or path.is_symlink()
-                        or path.name.endswith(_SIDECAR_SUFFIXES)
-                        or "/manifests/" not in path.as_posix()
-                    ):
+    if explicit_targets is not None:
+        targets = list(explicit_targets)
+    else:
+        if "oci" in active_ecosystems:
+            registry_root = settings.oss_data_root / "harbor" / "registry"
+            if registry_root.is_dir():
+                for ns_dir in sorted(registry_root.iterdir()):
+                    if not ns_dir.is_dir() or ns_dir.is_symlink():
                         continue
-                    rel = path.relative_to(ns_dir).as_posix()
-                    repo_part, _, tag_part = rel.partition("/manifests/")
-                    targets.append(("oci", ns_dir, path, rel, repo_part, tag_part or "latest"))
+                    for path in sorted(ns_dir.rglob("*")):
+                        if (
+                            not path.is_file()
+                            or path.is_symlink()
+                            or path.name.endswith(_SIDECAR_SUFFIXES)
+                            or "/manifests/" not in path.as_posix()
+                        ):
+                            continue
+                        rel = path.relative_to(ns_dir).as_posix()
+                        repo_part, _, tag_part = rel.partition("/manifests/")
+                        targets.append(("oci", ns_dir, path, rel, repo_part, tag_part or "latest"))
 
-    for eco, root_dir in (
-        ("maven", settings.trusted_maven_dir),
-        ("pypi", settings.trusted_pypi_dir),
-        ("homebrew", settings.trusted_homebrew_bottles_dir),
-    ):
-        if eco not in active_ecosystems or not root_dir.is_dir():
-            continue
-        for path in sorted(root_dir.rglob("*")):
-            if not path.is_file() or path.is_symlink() or path.name.endswith(_SIDECAR_SUFFIXES):
+        for eco, root_dir in (
+            ("maven", settings.trusted_maven_dir),
+            ("pypi", settings.trusted_pypi_dir),
+            ("homebrew", settings.trusted_homebrew_bottles_dir),
+        ):
+            if eco not in active_ecosystems or not root_dir.is_dir():
                 continue
-            rel = path.relative_to(root_dir).as_posix()
-            pkg_name, pkg_version = extract_package_coordinates(eco, rel)
-            targets.append((eco, root_dir, path, rel, pkg_name or rel, pkg_version or "unknown"))
+            for path in sorted(root_dir.rglob("*")):
+                if not path.is_file() or path.is_symlink() or path.name.endswith(_SIDECAR_SUFFIXES):
+                    continue
+                rel = path.relative_to(root_dir).as_posix()
+                pkg_name, pkg_version = extract_package_coordinates(eco, rel)
+                targets.append((eco, root_dir, path, rel, pkg_name or rel, pkg_version or "unknown"))
 
     async def _process_target(target: tuple[str, Path, Path, str, str, str]) -> None:
-        nonlocal scanned, clean_count, drift_updated_count, clamav_rescanned_count
+        nonlocal scanned, clean_count, drift_updated_count, clamav_rescanned_count, clamav_rescan_deferred_count
         eco, root_dir, path, rel, component, version = target
         if not path.exists() or not _matches_component_filter(component, c_filters):
             return
@@ -3191,36 +3218,43 @@ async def remediate_vulnerable_components(
             )
             effective_clamav_db = prev_clamav_db
 
-            # 1. ClamAV DB-version-gated rescan (only re-streams bytes when freshclam DB advances)
+            # 1. ClamAV DB-version-gated rescan (only re-streams bytes when freshclam DB advances).
+            # Skip when report generation is deferred for pre-upgrade artifacts (handled by idle backfill)
+            # and honor CLAMAV_RESCAN_MAX_PER_SWEEP to prevent full-cache storms on low-CPU NAS hosts.
             malware_detected = False
-            if (
+            needs_clamav_rescan = (
                 settings.clamav_rescan_on_db_update
-                and live_clamav_db_version
+                and bool(live_clamav_db_version)
                 and live_clamav_db_version != prev_clamav_db
-            ):
-                av_ok, av_status = await scanner_mod.scan_with_clamd_instream(
-                    path,
-                    settings.clamav_host,
-                    settings.clamav_port,
-                    required=False,
-                )
-                clamav_rescanned_count += 1
-                effective_clamav_status = av_status
-                effective_clamav_db = live_clamav_db_version
-                append_activity_event(
-                    settings.activity_log_path,
-                    source="remediation",
-                    event="CLAMAV_DB_RESCAN",
-                    ecosystem=eco,
-                    component=component,
-                    version=version,
-                    details=(
-                        f"clamav_db={prev_clamav_db or 'none'}->{live_clamav_db_version} "
-                        f"status={av_status}"
-                    ),
-                )
-                if not av_ok:
-                    malware_detected = True
+                and not (defer_missing_reports and prev_report is None)
+            )
+            if needs_clamav_rescan:
+                if clamav_rescan_budget > 0 and clamav_rescanned_count >= clamav_rescan_budget:
+                    clamav_rescan_deferred_count += 1
+                else:
+                    clamav_rescanned_count += 1
+                    av_ok, av_status = await scanner_mod.scan_with_clamd_instream(
+                        path,
+                        settings.clamav_host,
+                        settings.clamav_port,
+                        required=False,
+                    )
+                    effective_clamav_status = av_status
+                    effective_clamav_db = live_clamav_db_version
+                    append_activity_event(
+                        settings.activity_log_path,
+                        source="remediation",
+                        event="CLAMAV_DB_RESCAN",
+                        ecosystem=eco,
+                        component=component,
+                        version=version,
+                        details=(
+                            f"clamav_db={prev_clamav_db or 'none'}->{live_clamav_db_version} "
+                            f"status={av_status}"
+                        ),
+                    )
+                    if not av_ok:
+                        malware_detected = True
 
             # 2. SBOM-driven vulnerability evaluation (OSV batch + optional Trivy SBOM)
             sbom_path = path.with_name(f"{path.name}.sbom.cdx.json")
@@ -3304,8 +3338,12 @@ async def remediate_vulnerable_components(
                 )
             ):
                 try:
-                    digests_for_report = compute_digests(path)
-                    sbom_sha = compute_file_sha256(sbom_path) if sbom_path.is_file() else ""
+                    digests_for_report = await asyncio.to_thread(compute_digests, path)
+                    sbom_sha = (
+                        await asyncio.to_thread(compute_file_sha256, sbom_path)
+                        if sbom_path.is_file()
+                        else ""
+                    )
                     report_doc = build_scan_report_document(
                         ecosystem=eco,
                         pkg_name=component,
@@ -3330,7 +3368,8 @@ async def remediate_vulnerable_components(
                         previous_report=prev_report,
                         drift=drift,
                     )
-                    write_and_sign_scan_report(
+                    await asyncio.to_thread(
+                        write_and_sign_scan_report,
                         artifact_path=path,
                         report_doc=report_doc,
                         settings=settings,
@@ -3411,7 +3450,7 @@ async def remediate_vulnerable_components(
             if max_cvss < settings.cvss_fail_threshold:
                 clean_count += 1
                 if is_unscanned:
-                    digests = compute_digests(path)
+                    digests = await asyncio.to_thread(compute_digests, path)
                     append_provenance_record(
                         provenance_log_path=settings.provenance_log_path,
                         ecosystem=eco,
@@ -3429,6 +3468,8 @@ async def remediate_vulnerable_components(
                         clamav_db_version=effective_clamav_db,
                         scan_report_file=f"{prov_key}{SCAN_REPORT_SUFFIX}" if settings.scan_report_enabled else "",
                     )
+                if effective_item_delay > 0:
+                    await asyncio.sleep(effective_item_delay)
                 return
 
             # Phase 1: Quarantine vulnerable artifact immediately before attempting upgrades so
@@ -3569,6 +3610,7 @@ async def remediate_vulnerable_components(
         "clean_count": clean_count,
         "drift_updated_count": drift_updated_count,
         "clamav_rescanned_count": clamav_rescanned_count,
+        "clamav_rescan_deferred_count": clamav_rescan_deferred_count,
         "clamav_db_version": live_clamav_db_version,
         "quarantined_count": len(quarantined_items),
         "upgraded_count": len(upgraded_items),
@@ -4562,8 +4604,10 @@ async def backfill_missing_scan_reports(
     quarantined = 0
     processed = 0
     yielded_for_traffic = False
+    prov_index = _load_latest_provenance_map(settings.provenance_log_path) if missing_targets else {}
 
-    for eco, _, path, _, component, _ in missing_targets[:batch_limit]:
+    for target in missing_targets[:batch_limit]:
+        eco, _, path, _, _, _ = target
         if respect_idle and not is_gateway_idle(app_instance, settings.idle_backfill_quiet_seconds):
             yielded_for_traffic = True
             break
@@ -4573,9 +4617,11 @@ async def backfill_missing_scan_reports(
             settings=settings,
             app_instance=app_instance,
             ecosystems={eco},
-            comp_filters=[component],
             concurrency=1,
             defer_missing_reports=False,
+            explicit_targets=[target],
+            prov_index_override=prov_index,
+            item_delay_seconds=0.0,
         )
         processed += 1
         created += int(res.get("drift_updated_count", 0))

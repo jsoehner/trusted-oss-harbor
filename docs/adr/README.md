@@ -21,3 +21,4 @@
 | [0017](0017-oci-blob-scan-backpressure-and-retry-after-throttling.md) | Bounded OCI Blob Scan Concurrency & `HTTP 429 Retry-After` Backpressure | Accepted | 2026-12-11 |
 | [0018](0018-sbom-driven-vulnerability-drift-and-oci-scan-report-referrers.md) | SBOM-Driven Vulnerability Drift Scanning, ClamAV DB-Version Rescanning & Dual-Signed OCI 1.1 Scan Report Referrers | Accepted | 2026-12-13 |
 | [0019](0019-two-phase-remediation-and-clean-only-digest-recommendations.md) | Two-Phase Remediation Quarantine & CLEAN-Only Digest/Advisory Recommendations | Accepted | 2026-12-14 |
+| [0020](0020-single-container-nas-pacing-and-clamav-rescan-budgeting.md) | Single-Container NAS Resource Pacing, O(N) Scan-Report Backfill & ClamAV Rescan Budgeting | Accepted | 2026-12-14 |

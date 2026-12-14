@@ -97,6 +97,10 @@ class Settings(BaseSettings):
     github_username: str = Field(default="jsoehner", alias="GITHUB_USERNAME")
     github_token: str = Field(default="", alias="GITHUB_TOKEN")
     warmup_concurrency: int = Field(default=4, alias="WARMUP_CONCURRENCY")
+    rescan_concurrency: int = Field(default=0, alias="RESCAN_CONCURRENCY")
+    rescan_item_delay_seconds: float = Field(
+        default=0.0, alias="RESCAN_ITEM_DELAY_SECONDS"
+    )
     cve_rescan_interval_seconds: int = Field(
         default=3600, alias="CVE_RESCAN_INTERVAL_SECONDS"
     )
@@ -105,6 +109,9 @@ class Settings(BaseSettings):
     )
     clamav_rescan_on_db_update: bool = Field(
         default=True, alias="CLAMAV_RESCAN_ON_DB_UPDATE"
+    )
+    clamav_rescan_max_per_sweep: int = Field(
+        default=0, alias="CLAMAV_RESCAN_MAX_PER_SWEEP"
     )
     scan_report_enabled: bool = Field(
         default=True, alias="SCAN_REPORT_ENABLED"

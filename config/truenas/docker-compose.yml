@@ -7,8 +7,25 @@ services:
       - "8080:8080"
     volumes:
       - /mnt/Pool1/trusted-oss-data:/data
+    deploy:
+      resources:
+        limits:
+          cpus: "1.5"
+          memory: 2560M
     environment:
       - CVSS_FAIL_THRESHOLD=7.0
       - AUTO_PROMOTE_CLEAN_ARTIFACTS=true
       - UPSTREAM_MAVEN_URL=https://maven-central.storage-download.googleapis.com/maven2,https://repo.maven.apache.org/maven2,https://repo.spring.io/milestone
       - UPSTREAM_PYPI_SIMPLE_URL=https://pypi.org/simple
+      # Single-container NAS / Celeron-friendly concurrency & background pacing
+      - WARMUP_CONCURRENCY=1
+      - ENGINE_MAX_CONCURRENCY=1
+      - RESCAN_CONCURRENCY=1
+      - MAX_CONCURRENT_OCI_BLOB_SCANS=1
+      - CVE_RESCAN_INTERVAL_SECONDS=21600
+      - CLAMAV_RESCAN_MAX_PER_SWEEP=25
+      - RESCAN_ITEM_DELAY_SECONDS=0.5
+      - IDLE_BACKFILL_QUIET_SECONDS=120
+      - IDLE_BACKFILL_POLL_SECONDS=60
+      - IDLE_BACKFILL_BATCH_SIZE=5
+      - IDLE_BACKFILL_ITEM_DELAY_SECONDS=1.5
