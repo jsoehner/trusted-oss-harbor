@@ -56,24 +56,60 @@ def _version_sort_key(version: str) -> tuple[tuple[int, int, str], ...]:
     return tuple(key)
 
 
-def _resolve_newest_clean_versions(vuln_data: dict[str, Any]) -> dict[tuple[str, str], str]:
-    """Map (ecosystem, component) -> newest CLEAN cached version passing scanning."""
-    clean_by_comp: dict[tuple[str, str], list[str]] = {}
+def _collect_blocked_versions(vuln_data: dict[str, Any]) -> set[tuple[str, str, str]]:
+    """Return (ecosystem, component, version) tuples that are quarantined or non-CLEAN."""
+    blocked: set[tuple[str, str, str]] = set()
+    for q in vuln_data.get("quarantined") or []:
+        eco = str(q.get("ecosystem", "")).strip()
+        comp = str(q.get("component", "")).strip()
+        ver = str(q.get("version", "")).strip()
+        if eco and comp and ver:
+            blocked.add((eco, comp, ver))
+    for comp in vuln_data.get("components") or []:
+        if str(comp.get("vulnerability_status", "")).upper() == "CLEAN":
+            continue
+        eco = str(comp.get("ecosystem", "")).strip()
+        name = str(comp.get("component", "")).strip()
+        ver = str(comp.get("version", "")).strip()
+        if eco and name and ver:
+            blocked.add((eco, name, ver))
+    return blocked
+
+
+def _collect_clean_versions_by_component(
+    vuln_data: dict[str, Any],
+    blocked: set[tuple[str, str, str]] | None = None,
+) -> dict[tuple[str, str], set[str]]:
+    """Map (ecosystem, component) -> set of currently CLEAN cached versions (excluding blocked)."""
+    blocked_set = blocked if blocked is not None else _collect_blocked_versions(vuln_data)
+    clean_by_comp: dict[tuple[str, str], set[str]] = {}
     for comp in vuln_data.get("components") or []:
         if str(comp.get("vulnerability_status", "")).upper() != "CLEAN":
             continue
         eco = str(comp.get("ecosystem", "")).strip()
         name = str(comp.get("component", "")).strip()
         ver = str(comp.get("version", "")).strip()
-        if eco and name and ver and ver not in {"unknown"}:
-            clean_by_comp.setdefault((eco, name), []).append(ver)
+        if eco and name and ver and ver not in {"unknown"} and (eco, name, ver) not in blocked_set:
+            clean_by_comp.setdefault((eco, name), set()).add(ver)
+    return clean_by_comp
 
+
+def _resolve_newest_clean_versions(
+    vuln_data: dict[str, Any],
+    clean_by_comp: dict[tuple[str, str], set[str]] | None = None,
+) -> dict[tuple[str, str], str]:
+    """Map (ecosystem, component) -> newest CLEAN cached version passing scanning."""
+    clean_map = (
+        clean_by_comp
+        if clean_by_comp is not None
+        else _collect_clean_versions_by_component(vuln_data)
+    )
     newest: dict[tuple[str, str], str] = {}
     latest_tags = vuln_data.get("latest_tags") or {}
-    for (eco, name), versions in clean_by_comp.items():
-        unique_sorted = sorted(set(versions), key=_version_sort_key, reverse=True)
+    for (eco, name), versions in clean_map.items():
+        unique_sorted = sorted(versions, key=_version_sort_key, reverse=True)
         tag_ver = str((latest_tags.get(f"{eco}:{name}") or {}).get("latest_version", "")).strip()
-        if tag_ver and tag_ver in unique_sorted:
+        if tag_ver and tag_ver in versions:
             newest[(eco, name)] = tag_ver
         elif unique_sorted:
             newest[(eco, name)] = unique_sorted[0]
@@ -82,7 +118,9 @@ def _resolve_newest_clean_versions(vuln_data: dict[str, Any]) -> dict[tuple[str,
 
 def _build_vulnerable_upgrade_rows(vuln_data: dict[str, Any]) -> list[dict[str, Any]]:
     """Collect all vulnerable/quarantined component versions paired with newest passing upgrade version."""
-    newest_clean = _resolve_newest_clean_versions(vuln_data)
+    blocked = _collect_blocked_versions(vuln_data)
+    clean_by_comp = _collect_clean_versions_by_component(vuln_data, blocked=blocked)
+    newest_clean = _resolve_newest_clean_versions(vuln_data, clean_by_comp=clean_by_comp)
     rows: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str]] = set()
 
@@ -95,8 +133,17 @@ def _build_vulnerable_upgrade_rows(vuln_data: dict[str, Any]) -> list[dict[str, 
             continue
         seen.add(key)
         superseded = str(q.get("superseded_by") or "").strip()
-        clean_upgrade = superseded or newest_clean.get((eco, comp), "")
-        if clean_upgrade == ver:
+        comp_clean_versions = clean_by_comp.get((eco, comp), set())
+        if (
+            superseded
+            and superseded != ver
+            and (eco, comp, superseded) not in blocked
+            and superseded in comp_clean_versions
+        ):
+            clean_upgrade = superseded
+        else:
+            clean_upgrade = newest_clean.get((eco, comp), "")
+        if clean_upgrade == ver or (eco, comp, clean_upgrade) in blocked:
             clean_upgrade = ""
         rows.append(
             {
@@ -121,7 +168,7 @@ def _build_vulnerable_upgrade_rows(vuln_data: dict[str, Any]) -> list[dict[str, 
             continue
         seen.add(key)
         clean_upgrade = newest_clean.get((eco, comp), "")
-        if clean_upgrade == ver:
+        if clean_upgrade == ver or (eco, comp, clean_upgrade) in blocked:
             clean_upgrade = ""
         rows.append(
             {

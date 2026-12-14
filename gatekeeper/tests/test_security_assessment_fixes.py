@@ -517,4 +517,173 @@ def test_nginx_gateway_applies_pull_and_admin_rate_limits() -> None:
     assert conf.count("limit_req zone=gatekeeper_admin") >= 4
 
 
+def test_digest_and_advisories_prevent_circular_quarantined_recommendations() -> None:
+    """Quarantined sibling versions pointing at each other must NEVER be recommended as CLEAN upgrades."""
+    from app.advisories import build_vulnerability_advisories
+    from app.notifications import (
+        _build_vulnerable_upgrade_rows,
+        build_daily_digest,
+        render_daily_digest_html,
+    )
+
+    vuln_data = {
+        "summary": {"total": 2, "clean": 0, "vulnerable": 0, "unscanned": 0, "quarantined": 2},
+        "components": [],
+        "quarantined": [
+            {
+                "ecosystem": "pypi",
+                "component": "starlette",
+                "version": "1.9.0",
+                "max_cvss": 7.5,
+                "cve_ids": ["GHSA-3w57-8xmc-8v26", "GHSA-82r6-8w77-94w6"],
+                "quarantined_at": "2026-12-14T08:00:00+00:00",
+                "superseded_by": "1.10.0",
+                "artifact": "starlette/starlette-1.9.0-py3-none-any.whl",
+            },
+            {
+                "ecosystem": "pypi",
+                "component": "starlette",
+                "version": "1.10.0",
+                "max_cvss": 7.5,
+                "cve_ids": ["GHSA-3w57-8xmc-8v26", "GHSA-82r6-8w77-94w6"],
+                "quarantined_at": "2026-12-14T08:00:01+00:00",
+                "superseded_by": "1.9.0",
+                "artifact": "starlette/starlette-1.10.0-py3-none-any.whl",
+            },
+        ],
+        "latest_tags": {
+            "pypi:starlette": {"latest_version": "1.10.0"},
+        },
+    }
+
+    rows = _build_vulnerable_upgrade_rows(vuln_data)
+    assert len(rows) == 2
+    for row in rows:
+        assert row["newest_clean_version"] == "", f"Unexpected recommendation for {row}"
+
+    subject, body_text, _ = build_daily_digest(
+        health={"status": "ok", "role": "all", "cvss_fail_threshold": 7.0},
+        vuln_data=vuln_data,
+        activity_events=[],
+    )
+    assert "Newest Passing Version: None cached yet" in body_text
+    assert "Newest Passing Version: 1.10.0" not in body_text
+    assert "Newest Passing Version: 1.9.0" not in body_text
+
+    body_html = render_daily_digest_html(
+        subject=subject,
+        body_text=body_text,
+        health={"status": "ok", "role": "all", "cvss_fail_threshold": 7.0},
+        vuln_data=vuln_data,
+        activity_events=[],
+    )
+    assert "None cached yet" in body_html
+    assert "&#10003; 1.10.0" not in body_html
+    assert "&#10003; 1.9.0" not in body_html
+
+    advisories = build_vulnerability_advisories(
+        quarantined=vuln_data["quarantined"],
+        vulnerable_components=vuln_data["components"],
+    )
+    assert len(advisories) == 2
+    assert all(adv["superseded_by"] == "" for adv in advisories)
+
+    vuln_data_with_clean = {
+        **vuln_data,
+        "components": [
+            {
+                "ecosystem": "pypi",
+                "component": "starlette",
+                "version": "1.11.0",
+                "vulnerability_status": "CLEAN",
+                "max_cvss": 0.0,
+                "cve_ids": [],
+            }
+        ],
+    }
+    rows_clean = _build_vulnerable_upgrade_rows(vuln_data_with_clean)
+    assert len(rows_clean) == 2
+    assert all(row["newest_clean_version"] == "1.11.0" for row in rows_clean)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_remediation_does_not_cross_recommend_vulnerable_siblings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When two cached versions of the same package both fail CVE scan, neither may supersede the other."""
+    from unittest.mock import AsyncMock
+
+    import app.main as main_mod
+    import app.scanner as scanner_mod
+    from app.config import Settings
+    from app.remediation import load_quarantined_components
+
+    settings = Settings(
+        OSS_DATA_ROOT=tmp_path,
+        CLAMAV_REQUIRED=False,
+        CVE_SCANNER_MODE="trivy",
+        CVSS_FAIL_THRESHOLD=7.0,
+        CVE_RESCAN_INTERVAL_SECONDS=0,
+        SCAN_REPORT_ENABLED=False,
+    )
+    pkg_dir = settings.trusted_pypi_dir / "starlette"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    for ver in ("1.9.0", "1.10.0"):
+        whl = pkg_dir / f"starlette-{ver}-py3-none-any.whl"
+        whl.write_bytes(f"wheel-{ver}".encode("utf-8"))
+
+    monkeypatch.setattr(
+        scanner_mod,
+        "query_osv_vulnerabilities",
+        AsyncMock(return_value=(False, 0.0, [], "SKIPPED")),
+    )
+    monkeypatch.setattr(
+        scanner_mod,
+        "scan_with_trivy",
+        AsyncMock(
+            return_value=(
+                True,
+                7.5,
+                ["GHSA-3w57-8xmc-8v26", "GHSA-82r6-8w77-94w6"],
+                "VULNERABLE",
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        main_mod,
+        "fetch_upstream_pypi_distributions",
+        AsyncMock(
+            return_value=[
+                {
+                    "filename": "starlette-1.10.0-py3-none-any.whl",
+                    "version": "1.10.0",
+                    "url": "https://pypi.example/starlette-1.10.0-py3-none-any.whl",
+                },
+                {
+                    "filename": "starlette-1.9.0-py3-none-any.whl",
+                    "version": "1.9.0",
+                    "url": "https://pypi.example/starlette-1.9.0-py3-none-any.whl",
+                },
+            ]
+        ),
+    )
+    ensure_spy = AsyncMock()
+    monkeypatch.setattr(main_mod, "ensure_pypi_artifact_cached", ensure_spy)
+
+    main_mod.app.state.settings = settings
+    result = await main_mod.remediate_vulnerable_components(
+        settings=settings,
+        app_instance=main_mod.app,
+        ecosystems={"pypi"},
+    )
+
+    assert len(result["quarantined"]) == 2
+    assert all(item["superseded_by"] == "" for item in result["quarantined"])
+    ensure_spy.assert_not_awaited()
+
+    persisted = load_quarantined_components(settings.quarantine_dir)
+    assert len(persisted) == 2
+    assert all(rec["superseded_by"] == "" for rec in persisted)
+
+
 

@@ -163,16 +163,38 @@ def build_vulnerability_advisories(
             }
         )
 
+    blocked_versions: set[tuple[str, str, str]] = set()
     for q in quarantined:
+        q_eco = str(q.get("ecosystem", "")).strip()
+        q_comp = str(q.get("component", "")).strip()
+        q_ver = str(q.get("version", "")).strip()
+        if q_eco and q_comp and q_ver:
+            blocked_versions.add((q_eco, q_comp, q_ver))
+    for item in vulnerable_components or []:
+        if str(item.get("vulnerability_status", "")).upper() == "CLEAN":
+            continue
+        i_eco = str(item.get("ecosystem", "")).strip()
+        i_comp = str(item.get("component", "")).strip()
+        i_ver = str(item.get("version", "")).strip()
+        if i_eco and i_comp and i_ver:
+            blocked_versions.add((i_eco, i_comp, i_ver))
+
+    for q in quarantined:
+        q_eco = str(q.get("ecosystem", ""))
+        q_comp = str(q.get("component", ""))
+        q_ver = str(q.get("version", ""))
+        sup = str(q.get("superseded_by", "")).strip()
+        if sup and (sup == q_ver or (q_eco.strip(), q_comp.strip(), sup) in blocked_versions):
+            sup = ""
         _add_record(
-            eco=str(q.get("ecosystem", "")),
-            comp=str(q.get("component", "")),
-            ver=str(q.get("version", "")),
+            eco=q_eco,
+            comp=q_comp,
+            ver=q_ver,
             status="QUARANTINED",
             max_cvss=float(q.get("max_cvss", 0.0) or 0.0),
             cve_ids=list(q.get("cve_ids") or []),
             detected_at=str(q.get("quarantined_at", "")),
-            superseded_by=str(q.get("superseded_by", "")),
+            superseded_by=sup,
             artifact=str(q.get("artifact", "")),
         )
 

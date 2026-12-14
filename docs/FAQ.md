@@ -510,4 +510,13 @@ Harbor natively updates its Trivy database for OCI images stored in Harbor's int
 3. **Dual-signed OCI 1.1 Scan Report Referrers**: Whenever findings or ClamAV DB versions change (and never on no-op sweeps), Gatekeeper bumps the version of `<artifact>.scan-report.cdx.json`, re-signs it with **GPG (`.asc`)** and **ML-DSA-65 (`.mldsa65`)**, and serves the updated content-addressed digest via `/v2/{namespace}/{repo}/referrers/{digest}` (with `trusted-oss.scan.*` annotations) and `GET /bom/scan-report?purl=...`.
 4. **Idle-Time Retroactive Backfill**: Pre-existing cached components missing `.scan-report.cdx.json` are backfilled automatically during quiet windows (`IDLE_SCAN_REPORT_BACKFILL_ENABLED=true`, quiet for `30s`, `concurrency=1`, micro-batches of `25`, prioritized `oci -> homebrew -> pypi -> maven`), yielding immediately to live developer/CI traffic. Track coverage via `GET /catalog/vulnerabilities` (`scan_report_coverage_pct`) or trigger an on-demand batch via `POST /catalog/backfill-scan-reports?ecosystem=oci&limit=50`.
 
+---
+
+## Why did multiple quarantined versions of a package share identical GHSAs, and how are circular digest recommendations prevented?
+
+When a vulnerability resides in a **transitive dependency** (for example, `anyio < 4.14.2` pulled in via broad version ranges by both `pypi:starlette@1.9.0` and `pypi:starlette@1.10.0`), every cached version of the parent package inherits the same advisories until the transitive dependency is upgraded or pinned. Per [ADR 0019](adr/0019-two-phase-remediation-and-clean-only-digest-recommendations.md), Gatekeeper prevents circular upgrade recommendations (`1.9.0 <-> 1.10.0`) at two layers:
+
+1. **Two-phase remediation**: `remediate_vulnerable_components()` quarantines all newly vulnerable artifacts across the sweep *before* invoking `_try_upgrade_component()` with an exclusion set of all quarantined/vulnerable versions, eliminating concurrent cache-hit cross-recommendations.
+2. **CLEAN-only digest & advisory filtering**: Both the Daily Digest (`gatekeeper/app/notifications.py`) and the Advisories feed (`gatekeeper/app/advisories.py`) validate every `superseded_by` candidate against the current snapshot's `CLEAN` set and exclude all quarantined/non-`CLEAN` versions—displaying `None cached yet` instead of recommending another vulnerable version.
+
 

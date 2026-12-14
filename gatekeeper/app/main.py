@@ -2923,8 +2923,13 @@ async def _try_upgrade_component(
     rel_path: str,
     settings: Settings,
     app_instance: FastAPI,
+    excluded_versions: set[str] | None = None,
 ) -> dict[str, str] | None:
     """Fetch the newest clean upstream version and tag it 'latest'."""
+    skip_versions = {vulnerable_version}
+    if excluded_versions:
+        skip_versions.update(v for v in excluded_versions if v)
+
     if ecosystem == "pypi":
         upstream_urls = [u.strip() for u in settings.upstream_pypi_simple_url.split(",") if u.strip()]
         dists = await fetch_upstream_pypi_distributions(upstream_urls, component)
@@ -2932,7 +2937,7 @@ async def _try_upgrade_component(
         for d in dists:
             fname = d.get("filename", "")
             ver = d.get("version") or extract_package_coordinates("pypi", f"{component}/{fname}")[1]
-            if ver and ver != vulnerable_version:
+            if ver and ver not in skip_versions:
                 enriched.append((ver, d))
         enriched.sort(key=lambda pair: version_sort_key(pair[0]), reverse=True)
         seen_versions: set[str] = set()
@@ -2962,7 +2967,7 @@ async def _try_upgrade_component(
         ext = ".pom" if rel_path.endswith(".pom") else ".jar"
         group_path = group_id.replace(".", "/")
         for ver in versions:
-            if ver == vulnerable_version:
+            if ver in skip_versions:
                 continue
             candidate_rel = f"{group_path}/{artifact_id}/{ver}/{artifact_id}-{ver}{ext}"
             try:
@@ -3018,6 +3023,8 @@ async def remediate_vulnerable_components(
     quarantined_items: list[dict[str, Any]] = []
     upgraded_items: list[dict[str, Any]] = []
     failed_upgrades: list[dict[str, Any]] = []
+    pending_upgrades: list[dict[str, Any]] = []
+    sweep_vulnerable_versions: dict[tuple[str, str], set[str]] = {}
 
     live_clamav_db_version = ""
     if settings.clamav_rescan_on_db_update:
@@ -3340,15 +3347,84 @@ async def remediate_vulnerable_components(
                     )
                 return
 
-            upgrade = await _try_upgrade_component(
+            # Phase 1: Quarantine vulnerable artifact immediately before attempting upgrades so
+            # concurrent targets for the same component cannot see a sibling vulnerable version
+            # as a cached "clean" upgrade candidate.
+            dest_base = quarantine_artifact_with_sidecars(
+                artifact_path=path,
+                root_dir=root_dir,
+                quarantine_root=settings.quarantine_dir,
                 ecosystem=eco,
                 component=component,
-                vulnerable_version=version,
-                rel_path=rel,
-                settings=settings,
-                app_instance=app_instance,
+                version=version,
+                max_cvss=max_cvss,
+                cve_ids=cve_ids,
+                cve_status=cve_status,
+                superseded_by="",
             )
+            sweep_vulnerable_versions.setdefault((eco, component), set()).add(version)
+            pending_upgrades.append(
+                {
+                    "ecosystem": eco,
+                    "component": component,
+                    "version": version,
+                    "rel_path": rel,
+                    "max_cvss": max_cvss,
+                    "cve_ids": cve_ids,
+                    "meta_file": dest_base.with_name(f"{dest_base.name}.quarantine.json"),
+                }
+            )
+
+    if targets:
+        await asyncio.gather(*(_process_target(t) for t in targets))
+
+    # Phase 2: Resolve upgrades now that every vulnerable artifact from this sweep is quarantined.
+    if pending_upgrades:
+        known_quarantined_by_comp: dict[tuple[str, str], set[str]] = {}
+        for q_rec in load_quarantined_components(settings.quarantine_dir):
+            q_eco = str(q_rec.get("ecosystem", "")).strip()
+            q_comp = str(q_rec.get("component", "")).strip()
+            q_ver = str(q_rec.get("version", "")).strip()
+            if q_eco and q_comp and q_ver:
+                known_quarantined_by_comp.setdefault((q_eco, q_comp), set()).add(q_ver)
+        for comp_key, vers in sweep_vulnerable_versions.items():
+            known_quarantined_by_comp.setdefault(comp_key, set()).update(vers)
+
+        upgrade_cache: dict[tuple[str, str], dict[str, str] | None] = {}
+        for pending in pending_upgrades:
+            eco = pending["ecosystem"]
+            component = pending["component"]
+            version = pending["version"]
+            rel = pending["rel_path"]
+            max_cvss = pending["max_cvss"]
+            cve_ids = pending["cve_ids"]
+            meta_file: Path = pending["meta_file"]
+            comp_key = (eco, component)
+
+            if comp_key not in upgrade_cache:
+                upgrade_cache[comp_key] = await _try_upgrade_component(
+                    ecosystem=eco,
+                    component=component,
+                    vulnerable_version=version,
+                    rel_path=rel,
+                    settings=settings,
+                    app_instance=app_instance,
+                    excluded_versions=known_quarantined_by_comp.get(comp_key, set()),
+                )
+            upgrade = upgrade_cache[comp_key]
             superseded_by = upgrade["version"] if upgrade else ""
+            if superseded_by and superseded_by in known_quarantined_by_comp.get(comp_key, set()):
+                superseded_by = ""
+                upgrade = None
+
+            if superseded_by and meta_file.is_file():
+                try:
+                    meta_doc = json.loads(meta_file.read_text(encoding="utf-8"))
+                    meta_doc["superseded_by"] = superseded_by
+                    meta_file.write_text(json.dumps(meta_doc, indent=2) + "\n", encoding="utf-8")
+                except (OSError, json.JSONDecodeError):
+                    pass
+
             if upgrade:
                 upgraded_items.append(
                     {
@@ -3371,18 +3447,6 @@ async def remediate_vulnerable_components(
             else:
                 failed_upgrades.append({"ecosystem": eco, "component": component, "version": version})
 
-            quarantine_artifact_with_sidecars(
-                artifact_path=path,
-                root_dir=root_dir,
-                quarantine_root=settings.quarantine_dir,
-                ecosystem=eco,
-                component=component,
-                version=version,
-                max_cvss=max_cvss,
-                cve_ids=cve_ids,
-                cve_status=cve_status,
-                superseded_by=superseded_by,
-            )
             logger.warning(
                 "[CACHE] QUARANTINED ecosystem=%s component=%s version=%s max_cvss=%.1f cves=%s superseded_by=%s",
                 eco,
@@ -3411,9 +3475,6 @@ async def remediate_vulnerable_components(
                     "superseded_by": superseded_by,
                 }
             )
-
-    if targets:
-        await asyncio.gather(*(_process_target(t) for t in targets))
 
     alert_summary = await dispatch_vulnerability_alerts(settings, quarantined_items)
 
