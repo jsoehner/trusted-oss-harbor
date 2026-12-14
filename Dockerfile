@@ -13,9 +13,19 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1
 
-RUN apk add --no-cache \
-    python-3.13 \
-    py3.13-pip
+RUN set -e; \
+    for attempt in 1 2 3 4; do \
+      if apk add --no-cache \
+        python-3.13 \
+        py3.13-pip; then \
+        exit 0; \
+      fi; \
+      if [ "${attempt}" -eq 4 ]; then \
+        exit 1; \
+      fi; \
+      echo "apk add failed (attempt ${attempt}/4); retrying in $((attempt * 3))s..." >&2; \
+      sleep $((attempt * 3)); \
+    done
 
 WORKDIR /build
 COPY gatekeeper/requirements.txt /build/requirements.txt
@@ -47,17 +57,27 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     AUTO_PROMOTE_CLEAN_ARTIFACTS=true \
     PQC_SIGNING_ENABLED=true
 
-# 1. Install minimal runtime packages from Chainguard Wolfi
-RUN apk add --no-cache \
-    bash \
-    ca-certificates \
-    clamav-1.5 \
-    curl \
-    gpg \
-    gpg-agent \
-    nginx-stable \
-    python-3.13 \
-    supervisor
+# 1. Install minimal runtime packages from Chainguard Wolfi (with retry for transient CDN TLS EOFs)
+RUN set -e; \
+    for attempt in 1 2 3 4; do \
+      if apk add --no-cache \
+        bash \
+        ca-certificates \
+        clamav-1.5 \
+        curl \
+        gpg \
+        gpg-agent \
+        nginx-stable \
+        python-3.13 \
+        supervisor; then \
+        exit 0; \
+      fi; \
+      if [ "${attempt}" -eq 4 ]; then \
+        exit 1; \
+      fi; \
+      echo "apk add failed (attempt ${attempt}/4); retrying in $((attempt * 3))s..." >&2; \
+      sleep $((attempt * 3)); \
+    done
 
 # 2. Create service users and runtime directories
 RUN addgroup -g 10001 -S gatekeeper && \
