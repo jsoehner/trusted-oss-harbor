@@ -2372,7 +2372,6 @@ async def get_catalog_cache_status(
 ) -> dict[str, Any]:
     """Return current cache status for Chainguard containers, Maven, and PyPI components."""
     require_admin_token(x_gatekeeper_token, settings)
-    """Return current cache status for Chainguard containers, Maven, and PyPI components."""
     cat_path = _active_catalog_path(settings)
     if not cat_path.exists():
         return {"chainguard_containers": [], "spring_boot_components": [], "pypi_components": []}
@@ -3682,7 +3681,6 @@ async def get_catalog_retention_endpoint(
 ) -> dict[str, Any]:
     """Return disk runway, cache growth rate, and components approaching/past the unused TTL."""
     require_admin_token(x_gatekeeper_token, settings)
-    """Return disk runway, cache growth rate, and components approaching/past the unused TTL."""
     return build_cache_retention_report(settings)
 
 
@@ -3807,8 +3805,6 @@ async def get_provenance_log(
 ) -> dict[str, Any]:
     """Return paginated cryptographic provenance attestations."""
     require_admin_token(x_gatekeeper_token, settings)
-) -> dict[str, Any]:
-    """Return paginated cryptographic provenance attestations."""
     safe_limit = max(1, min(limit, 2000))
     safe_offset = max(0, offset)
     records: list[dict[str, Any]] = []
@@ -3832,7 +3828,6 @@ async def get_activity_log(
 ) -> dict[str, Any]:
     """Return recent scheduled task, rescan, quarantine, and GC activity events (newest first)."""
     require_admin_token(x_gatekeeper_token, settings)
-    """Return recent scheduled task, rescan, quarantine, and GC activity events (newest first)."""
     events_filter = {e.strip().upper() for e in (event or "").split(",") if e.strip()} or None
     sources_filter = {s.strip().lower() for s in (source or "").split(",") if s.strip()} or None
     events = read_activity_events(
