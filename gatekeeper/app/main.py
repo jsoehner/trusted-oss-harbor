@@ -2368,7 +2368,10 @@ async def warm_seed_catalog(
 @app.get("/catalog/status")
 async def get_catalog_cache_status(
     settings: Annotated[Settings, Depends(get_settings)],
+    x_gatekeeper_token: Annotated[str | None, Header()] = None,
 ) -> dict[str, Any]:
+    """Return current cache status for Chainguard containers, Maven, and PyPI components."""
+    require_admin_token(x_gatekeeper_token, settings)
     """Return current cache status for Chainguard containers, Maven, and PyPI components."""
     cat_path = _active_catalog_path(settings)
     if not cat_path.exists():
@@ -3675,7 +3678,10 @@ async def remediate_catalog_endpoint(
 @app.get("/catalog/retention")
 async def get_catalog_retention_endpoint(
     settings: Annotated[Settings, Depends(get_settings)],
+    x_gatekeeper_token: Annotated[str | None, Header()] = None,
 ) -> dict[str, Any]:
+    """Return disk runway, cache growth rate, and components approaching/past the unused TTL."""
+    require_admin_token(x_gatekeeper_token, settings)
     """Return disk runway, cache growth rate, and components approaching/past the unused TTL."""
     return build_cache_retention_report(settings)
 
@@ -3795,8 +3801,12 @@ async def get_mldsa65_fingerprint(
 @app.get("/audit/provenance")
 async def get_provenance_log(
     settings: Annotated[Settings, Depends(get_settings)],
+    x_gatekeeper_token: Annotated[str | None, Header()] = None,
     limit: int = 500,
     offset: int = 0,
+) -> dict[str, Any]:
+    """Return paginated cryptographic provenance attestations."""
+    require_admin_token(x_gatekeeper_token, settings)
 ) -> dict[str, Any]:
     """Return paginated cryptographic provenance attestations."""
     safe_limit = max(1, min(limit, 2000))
@@ -3815,10 +3825,13 @@ async def get_provenance_log(
 @app.get("/audit/activity")
 async def get_activity_log(
     settings: Annotated[Settings, Depends(get_settings)],
+    x_gatekeeper_token: Annotated[str | None, Header()] = None,
     limit: int = 50,
     event: str | None = None,
     source: str | None = None,
 ) -> dict[str, Any]:
+    """Return recent scheduled task, rescan, quarantine, and GC activity events (newest first)."""
+    require_admin_token(x_gatekeeper_token, settings)
     """Return recent scheduled task, rescan, quarantine, and GC activity events (newest first)."""
     events_filter = {e.strip().upper() for e in (event or "").split(",") if e.strip()} or None
     sources_filter = {s.strip().lower() for s in (source or "").split(",") if s.strip()} or None
@@ -5033,7 +5046,6 @@ async def serve_homebrew_bottle(
     bottle_path: str,
     request: Request,
     settings: Annotated[Settings, Depends(get_settings)],
-    x_simulated_cvss: Annotated[float, Header()] = 0.0,
 ) -> FileResponse:
     """Quarantine-scan-sign pull-through cache for Homebrew bottles (HOMEBREW_BOTTLE_DOMAIN)."""
     base_rel_path, sidecar_suffix = _split_homebrew_sidecar(bottle_path.lstrip("/"))
@@ -5093,7 +5105,7 @@ async def serve_homebrew_bottle(
             ecosystem="homebrew",
             artifact_rel_path=base_rel_path,
             settings=settings,
-            simulated_cvss=x_simulated_cvss if settings.allow_simulated_cvss else 0.0,
+            simulated_cvss=0.0,
         )
         _record_artifact_requested(settings, "homebrew", base_rel_path, "MISS")
         return FileResponse(

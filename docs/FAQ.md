@@ -114,9 +114,10 @@ You can select which signature mode your client verifies via `--sig-mode` in [`s
 Query the HMAC-authenticated provenance log (`GET /audit/provenance`) filtered by the manifest's SHA-256 hex digest:
 
 ```bash
-TOTAL=$(curl -fsSL "http://oss.jsigroup.local:8080/audit/provenance?limit=1" | jq -r '.total')
+TOKEN="<your_gatekeeper_admin_token>"
+TOTAL=$(curl -fsSL -H "X-Gatekeeper-Token: ${TOKEN}" "http://oss.jsigroup.local:8080/audit/provenance?limit=1" | jq -r '.total')
 OFFSET=$(( TOTAL > 500 ? TOTAL - 500 : 0 ))
-curl -fsSL "http://oss.jsigroup.local:8080/audit/provenance?offset=${OFFSET}&limit=500" | jq --arg sha "<manifest_sha256_hex>" '
+curl -fsSL -H "X-Gatekeeper-Token: ${TOKEN}" "http://oss.jsigroup.local:8080/audit/provenance?offset=${OFFSET}&limit=500" | jq --arg sha "<manifest_sha256_hex>" '
   [.records[] | select(.sha256 == $sha)] | last
   | {timestamp, ecosystem, artifact, sha256, clamav_status, cve_status, max_cvss, cbom_scan_status, pqc_status, attestation_hmac}
 '
@@ -226,7 +227,7 @@ curl -fsSL "http://${REGISTRY}/catalog/advisories?ecosystem=pypi&component=reque
 To inspect real-time pull-through blocks that never entered the trusted cache—such as **ClamAV malware detections**, **Zip-Slip / encrypted archive violations**, or **`CVSS >= 7.0` rejects**—check `/audit/activity`:
 
 ```bash
-curl -fsSL "http://${REGISTRY}/audit/activity?limit=25" \
+curl -fsSL -H "X-Gatekeeper-Token: <token>" "http://${REGISTRY}/audit/activity?limit=25" \
   | jq '.events[] | select(.event | test("BLOCKED|QUARANTINED")) | {timestamp, event, ecosystem, component, version, details}'
 ```
 
@@ -363,7 +364,7 @@ curl -fsSL "http://${REGISTRY}/catalog/advisories?ecosystem=homebrew&component=o
 To inspect real-time pull-through blocks (ClamAV malware detections, Zip-Slip/encrypted archive violations, or `CVSS >= 7.0` rejects that returned `HTTP 451`), filter `/audit/activity` for `homebrew`:
 
 ```bash
-curl -fsSL "http://${REGISTRY}/audit/activity?limit=25" \
+curl -fsSL -H "X-Gatekeeper-Token: <token>" "http://${REGISTRY}/audit/activity?limit=25" \
   | jq '.events[] | select(.ecosystem == "homebrew" and (.event | test("BLOCKED|QUARANTINED"))) | {timestamp, event, component, version, details}'
 ```
 
@@ -552,4 +553,28 @@ flowchart LR
 ```
 
 
+## 11. How do I query audit logs and catalog status after the security hardening update?
+
+Per [ADR 0021](adr/0021-hardening-unauthenticated-api-surface-and-removing-debug-channels.md), internal operational endpoints (`/audit/provenance`, `/audit/activity`, `/catalog/status`, `/catalog/retention`) are now gated behind the `X-Gatekeeper-Token` header to prevent unauthenticated information disclosure and resource exhaustion.
+
+To query these endpoints, you must provide the admin token:
+
+```bash
+# Set your token (replace with your actual GATEKEEPER_ADMIN_TOKEN)
+export TOKEN="<your_gatekeeper_admin_token>"
+
+# Query provenance log
+curl -fsSL -H "X-Gatekeeper-Token: ${TOKEN}" \
+  "http://oss.jsigroup.local:8080/audit/provenance?limit=10" | jq
+
+# Query activity log
+curl -fsSL -H "X-Gatekeeper-Token: ${TOKEN}" \
+  "http://oss.jsigroup.local:8080/audit/activity?limit=25" | jq
+
+# Query catalog status
+curl -fsSL -H "X-Gatekeeper-Token: ${TOKEN}" \
+  "http://oss.jsigroup.local:8080/catalog/status" | jq
+```
+
+**Note**: The public advisory feed (`/catalog/advisories`, `/catalog/vulnerabilities`) remains unauthenticated for CI/CD integration and developer visibility. Only internal operational and audit endpoints require the token.
 
