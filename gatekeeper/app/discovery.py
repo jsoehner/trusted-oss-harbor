@@ -401,7 +401,7 @@ async def discover_github_projects(
                     )
                     if resp.status_code == 200:
                         manifests[fname] = resp.text
-                except Exception:
+                except Exception:  # nosec B112 - per-file manifest fetch resilience; failures are skipped
                     continue
             if manifests:
                 _collect_from_manifest_map(

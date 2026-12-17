@@ -65,7 +65,7 @@ services:
       GATEKEEPER_ROLE: frontend
       BUS_URL: redis://oss-bus:6379/0
       BUS_PASSWORD: ${BUS_PASSWORD:?BUS_PASSWORD must be set}
-      BUS_SIGNING_KEY: ${BUS_SIGNING_KEY:-}
+      BUS_SIGNING_KEY: ${BUS_SIGNING_KEY:?BUS_SIGNING_KEY must be set}
       TRIVY_REQUIRED: ${TRIVY_REQUIRED:-true}
       GPG_ALLOW_AUTOGEN: ${GPG_ALLOW_AUTOGEN:-false}
       OSS_DATA_ROOT: /data/trusted-oss
@@ -126,7 +126,7 @@ services:
       GATEKEEPER_ROLE: engine
       BUS_URL: redis://oss-bus:6379/0
       BUS_PASSWORD: ${BUS_PASSWORD:?BUS_PASSWORD must be set}
-      BUS_SIGNING_KEY: ${BUS_SIGNING_KEY:-}
+      BUS_SIGNING_KEY: ${BUS_SIGNING_KEY:?BUS_SIGNING_KEY must be set}
       TRIVY_REQUIRED: ${TRIVY_REQUIRED:-true}
       GPG_ALLOW_AUTOGEN: ${GPG_ALLOW_AUTOGEN:-false}
       ENGINE_MAX_CONCURRENCY: ${ENGINE_MAX_CONCURRENCY:-2}

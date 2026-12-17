@@ -140,7 +140,7 @@ def _detect_oci_manifest_media_type(manifest_file: Path, reference: str) -> str:
                 return "application/vnd.oci.image.index.v1+json"
             if isinstance(doc.get("layers"), list):
                 return "application/vnd.oci.image.manifest.v1+json"
-    except Exception:
+    except Exception:  # nosec B110 - media-type sniffing with safe default fallback
         pass
     return "application/vnd.oci.image.index.v1+json"
 

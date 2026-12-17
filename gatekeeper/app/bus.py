@@ -180,6 +180,12 @@ class ValkeyJobBus(BaseJobBus):
             password=password or None,
             decode_responses=True,
         )
+        if not self._signing_key:
+            logger.warning(
+                "[BUS] SECURITY WARNING: ValkeyJobBus constructed without a signing key "
+                "(BUS_SIGNING_KEY unset); HMAC job-envelope verification is DISABLED. "
+                "Set BUS_SIGNING_KEY to enable envelope signing."
+            )
 
     def _sign_envelope(self, job_id: str, job_type: str, payload_json: str) -> str:
         if not self._signing_key:

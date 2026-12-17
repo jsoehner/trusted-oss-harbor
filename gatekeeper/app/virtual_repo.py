@@ -137,7 +137,7 @@ async def fetch_upstream_pypi_distributions(
                     headers=headers,
                     configured_hosts=configured_hosts,
                 )
-            except Exception:
+            except Exception:  # nosec B112 - per-upstream index fetch resilience; failures are skipped
                 continue
             if resp.status_code != 200:
                 continue
@@ -163,7 +163,7 @@ async def fetch_upstream_pypi_distributions(
                             )
                     if files:
                         return files
-                except Exception:
+                except Exception:  # nosec B110 - PEP 691 JSON parse resilience; falls through to PEP 503 parser
                     pass
 
             parser = _Pep503LinkParser(str(resp.url))

@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import os
-import subprocess
+import subprocess  # nosec B404 - list-form subprocess with fixed gpg binary, no shell
 from pathlib import Path
 from typing import Any, Tuple
 
@@ -145,7 +145,7 @@ def ensure_gpg_signing_key(
     public_keys_dir: Path,
     key_name: str = "Trusted OSS Supply Chain Authority",
     key_email: str = "oss-signing@the-techy.com",
-    passphrase: str = "",
+    passphrase: str = "",  # nosec B107 - empty default; real passphrase supplied via env/stdin
     allow_autogen: bool = True,
 ) -> Path:
     """Ensure a GPG signing key exists in gnupghome and export trusted-oss-pubkey.asc."""
@@ -155,7 +155,7 @@ def ensure_gpg_signing_key(
     pubkey_file = public_keys_dir / "trusted-oss-pubkey.asc"
 
     env = {**os.environ, "GNUPGHOME": str(gnupghome)}
-    list_proc = subprocess.run(
+    list_proc = subprocess.run(  # nosec B603 B607 - fixed gpg binary, list form, no shell
         ["gpg", "--batch", "--list-secret-keys", "--with-colons", key_email],
         env=env,
         capture_output=True,
@@ -195,7 +195,7 @@ def ensure_gpg_signing_key(
             "Expire-Date: 2y\n"
             "%commit\n"
         )
-        gen_proc = subprocess.run(
+        gen_proc = subprocess.run(  # nosec B603 B607 - fixed gpg binary, list form, no shell
             gen_cmd,
             input=batch_spec,
             env=env,
@@ -206,7 +206,7 @@ def ensure_gpg_signing_key(
         if gen_proc.returncode != 0:
             raise SigningError(f"Failed to initialize GPG signing key: {gen_proc.stderr}")
 
-    exp_proc = subprocess.run(
+    exp_proc = subprocess.run(  # nosec B603 B607 - fixed gpg binary, list form, no shell
         ["gpg", "--batch", "--armor", "--export", key_email],
         env=env,
         capture_output=True,
@@ -223,7 +223,7 @@ def ensure_gpg_signing_key(
 def sign_artifact_detached_gpg(
     artifact_path: Path,
     gnupghome: Path,
-    passphrase: str = "",
+    passphrase: str = "",  # nosec B107 - empty default; real passphrase supplied via env/stdin
     key_id: str = "",
 ) -> Path:
     """Create a detached ASCII-armored GPG signature (.asc) and verify it before returning."""
@@ -246,7 +246,7 @@ def sign_artifact_detached_gpg(
         cmd.extend(["--pinentry-mode", "loopback", "--passphrase-fd", "0"])
     cmd.append(str(artifact_path))
 
-    proc = subprocess.run(
+    proc = subprocess.run(  # nosec B603 B607 - fixed gpg binary, list form, no shell
         cmd,
         input=f"{passphrase}\n" if passphrase else None,
         env=env,
@@ -257,7 +257,7 @@ def sign_artifact_detached_gpg(
     if proc.returncode != 0 or not sig_path.exists():
         raise SigningError(f"GPG signing failed for {artifact_path.name}: {proc.stderr}")
 
-    verify_proc = subprocess.run(
+    verify_proc = subprocess.run(  # nosec B603 B607 - fixed gpg binary, list form, no shell
         ["gpg", "--batch", "--verify", str(sig_path), str(artifact_path)],
         env=env,
         capture_output=True,
@@ -281,7 +281,7 @@ def verify_artifact_signature(
     if not artifact_path.exists() or not sig_path.exists():
         return False
     env = {**os.environ, "GNUPGHOME": str(gnupghome)}
-    proc = subprocess.run(
+    proc = subprocess.run(  # nosec B603 B607 - fixed gpg binary, list form, no shell
         ["gpg", "--batch", "--verify", str(sig_path), str(artifact_path)],
         env=env,
         capture_output=True,

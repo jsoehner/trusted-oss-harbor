@@ -24,3 +24,4 @@
 | [0020](0020-single-container-nas-pacing-and-clamav-rescan-budgeting.md) | Single-Container NAS Resource Pacing, O(N) Scan-Report Backfill & ClamAV Rescan Budgeting | Accepted | 2026-12-14 |
 | [0021](0021-hardening-unauthenticated-api-surface-and-removing-debug-channels.md) | Hardening Unauthenticated API Surface and Removing Debug Channels | Accepted | 2026-12-16 |
 | [0022](0022-piolium-balanced-security-assessment-remediation.md) | Piolium Balanced Security Assessment Remediation & Defense-in-Depth Hardening | Accepted | 2026-12-16 |
+| [0023](0023-security-posture-re-review-bus-signing-and-governance-alignment.md) | Security Posture Re-Review — Bus Signing Fail-Closed, Governance Alignment & Audit Artifact Hygiene | Accepted | 2026-12-16 |

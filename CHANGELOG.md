@@ -37,6 +37,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OCI 1.1 Referrers `Content-Type` Header (`gatekeeper/app/main.py`)**: Set `media_type="application/vnd.oci.image.index.v1+json"` on `get_oci_referrers()` responses so `oras discover` v1.4+ populates attached CycloneDX SBOM/CBOM referrers natively without falling back to the OCI 1.0 `sha256-<hex>` tag lookup.
 
 ### Security
+- **Security Posture Re-Review & Governance Alignment ([SecADR-0023](docs/adr/0023-security-posture-re-review-bus-signing-and-governance-alignment.md))**:
+  - **Fail-Closed Bus Signing (`F-1`)**: `docker-compose.yml` now hard-fails without `BUS_SIGNING_KEY` (`${BUS_SIGNING_KEY:?...}`) for both frontend and engine, and `ValkeyJobBus` logs a loud `SECURITY WARNING` when constructed without a signing key.
+  - **Governance Workflow Completion (`F-4`)**: Added SHA-pinned Trivy filesystem scan (SARIF upload), PR-only ADR Gatekeeper job (`scripts/adr_gate.py`), `p/secrets` + `p/cwe-top-25` Semgrep rulesets, and pinned scanner versions (`bandit==1.9.4`, `pip-audit==2.10.1`, `semgrep==1.171.0`) in `.github/workflows/security-governance.yml`.
+  - **Dependabot Cooldown Alignment (`F-3`)**: Set `cooldown: default-days: 7` across github-actions, docker, docker-compose, and pip ecosystems per OKF policy.
+  - **Audit Artifact Hygiene (`F-5`, `F-6`)**: Removed stray `nul` device-name artifact; gitignored `security-scan/`, `piolium/*` (except curated `piolium/semgrep-rules/`), `.vscode/`, and `.trivy-cache/`.
+  - **Static Analysis Signal at Zero (`F-7`)**: Triaged all 25 Bandit LOW findings with justified `# nosec` annotations across `signer.py`, `bom_generator.py`, `crypto_risk.py`, `discovery.py`, `main.py`, `remediation.py`, and `virtual_repo.py`; Bandit now reports 0 findings.
+  - **Stale Test Alignment (`T-1`)**: Updated two `test_gatekeeper.py` tests to send `X-Gatekeeper-Token` on `/audit/provenance` calls, matching SEC-11/p8-004 hardening.
 - **Piolium Balanced Security Assessment Remediation ([SecADR-0022](docs/adr/0022-piolium-balanced-security-assessment-remediation.md))**:
   - **Authenticated & Signed Valkey Job Bus (`p8-001`)**: Enforced `--requirepass` (`BUS_PASSWORD`) in `docker-compose.yml` and added HMAC-SHA256 job envelope signing/verification + `ALLOWED_JOB_TYPES` allowlist in `gatekeeper/app/bus.py`.
   - **Per-Hop SSRF & OCI Realm Validation (`p8-002`, `p8-006`)**: Added `gatekeeper/app/http_security.py` (`ssrf_safe_get`, `ssrf_safe_stream`), guarded `_acquire_oci_bearer_token()` `WWW-Authenticate` realm fetches, and replaced `follow_redirects=True` across all upstream fetch clients with `follow_redirects=False` and per-hop `Location` validation.

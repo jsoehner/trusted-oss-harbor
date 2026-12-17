@@ -94,7 +94,7 @@ async def fetch_upstream_maven_versions(
                         versions.append(node.text.strip())
                 if versions:
                     break
-            except Exception:
+            except Exception:  # nosec B112 - per-source version listing resilience; failures are skipped
                 continue
 
     deduped = sorted(set(versions), key=version_sort_key, reverse=True)
@@ -237,7 +237,7 @@ def load_component_access_map(settings: Settings) -> dict[str, float]:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if isinstance(raw, dict):
             return {str(k): float(v) for k, v in raw.items() if isinstance(v, (int, float))}
-    except Exception:
+    except Exception:  # nosec B110 - optional access-map load; empty dict fallback
         pass
     return {}
 
@@ -505,7 +505,7 @@ def build_cache_retention_report(settings: Settings) -> dict[str, Any]:
                 if ts_val >= cutoff:
                     recent_bytes += int(rec.get("size_bytes", 0) or 0)
                     earliest_ts = min(earliest_ts, ts_val)
-            except Exception:
+            except Exception:  # nosec B112 - per-record provenance parse resilience; malformed lines are skipped
                 continue
 
     span_days = max(1.0, (now - earliest_ts) / 86400.0)

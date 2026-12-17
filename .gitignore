@@ -28,3 +28,11 @@ htmlcov/
 demo-detailed.log
 demo-output.log
 demo-*.log
+# Security audit working artifacts (PoCs, runtime keys, scan output)
+security-scan/
+piolium/*
+!piolium/semgrep-rules/
+.vscode/
+
+# Trivy scan cache
+.trivy-cache/

@@ -44,7 +44,7 @@ jobs:
           python-version: "3.13"
 
       - name: Install security scanners
-        run: python -m pip install --no-cache-dir bandit pip-audit semgrep
+        run: python -m pip install --no-cache-dir bandit==1.9.4 pip-audit==2.10.1 semgrep==1.171.0
 
       - name: Run Bandit SAST (Medium+ severity)
         run: bandit -r gatekeeper/app scripts client-templates -ll
@@ -57,6 +57,8 @@ jobs:
           semgrep scan \
             --config p/security-audit \
             --config p/owasp-top-ten \
+            --config p/secrets \
+            --config p/cwe-top-25 \
             --error \
             --severity ERROR \
             --sarif --output semgrep-results.sarif \
@@ -68,3 +70,56 @@ jobs:
         with:
           sarif_file: semgrep-results.sarif
           category: semgrep-sast
+  dependency-vulnerability-scan:
+    name: Trivy Filesystem & Dependency Scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Run Trivy filesystem scan (SARIF)
+        uses: aquasecurity/trivy-action@b6643a29fecd7f34b3597bc6acb0a98b03d33ff8 # v0.33.1
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: sarif
+          output: trivy-results.sarif
+          severity: HIGH,CRITICAL
+          exit-code: '0'
+          ignore-unfixed: true
+
+      - name: Upload Trivy SARIF to GitHub Security Tab
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        if: always()
+        with:
+          sarif_file: trivy-results.sarif
+          category: trivy-fs
+
+  adr-gatekeeper:
+    name: ADR Gatekeeper (architectural change requires ADR)
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.13
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - name: Enforce ADR update for architectural changes
+        env:
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: python scripts/adr_gate.py "$BASE_REF"

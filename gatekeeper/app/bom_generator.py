@@ -459,7 +459,7 @@ def _extract_sbom_dependencies_from_archive(file_path: Path) -> list[dict[str, s
                                         })
                         except ET.ParseError:
                             pass
-    except Exception:
+    except Exception:  # nosec B110 - best-effort BOM enrichment; unparseable manifests are skipped
         pass
     return deps
 
@@ -833,7 +833,7 @@ def inspect_oci_layers(
                                             "application-code",
                                             primitives_by_origin,
                                         )
-                        except Exception:
+                        except Exception:  # nosec B110 - per-member scan resilience; unscannable members are skipped
                             pass
                         continue
 

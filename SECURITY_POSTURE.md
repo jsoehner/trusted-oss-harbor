@@ -72,3 +72,30 @@ A full-lifecycle security assessment of `trusted-oss-harbor` identified **13 sec
 | p8-009 | **Low** | CWE-770 | `oss-gateway.conf`, `appliance-gateway.conf` | Missing `limit_req` on `/homebrew/` and `/bom/` locations. | Added `limit_req` zones across `/homebrew/`, `/bom/`, and remaining gateway routes in both configs. | **Fixed** |
 | p8-010 | **Low** | CWE-770 | `gatekeeper/app/main.py` | Unbounded `scan_roots` list in `DiscoverRequest` / `WarmRequest`. | Capped `scan_roots` (`max_length=20`), bounded `max_projects` (`1..200`), and enforced `WORKSPACE_SCAN_ROOTS` containment. | **Fixed** |
 | p8-011 | **Low** | CWE-321 / CWE-311 | `signer.py`, `config.py` | GPG signing key silently auto-generated with `%no-protection` when unprovisioned. | Added `GPG_ALLOW_AUTOGEN` guard (`false` in prod manifests), passphrase-protected autogen support, and loud warning log. | **Fixed** |
+---
+
+## Follow-Up Security Posture Re-Review & Remediation (2026-12-16)
+
+- **Assessment Date**: 2026-12-16
+- **Methodology**: Fresh Bandit, Semgrep (`p/security-audit`, `p/owasp-top-ten`, `p/secrets`, `p/cwe-top-25`), `pip-audit`, Trivy 0.77.0 filesystem scan, manual source review, CI/CD governance audit vs OKF policies
+- **Architectural Record**: [SecADR-0023](docs/adr/0023-security-posture-re-review-bus-signing-and-governance-alignment.md)
+- **Result**: All 24 previously remediated defects verified still fixed; **7 new findings** (`3 Medium`, `3 Low`, `1 Info`) identified and **all remediated** (`F-1`..`F-7`, plus `T-1` stale-test alignment).
+
+| ID | Severity | Component | Defect Summary | Remediation | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| F-1 | **Medium** | `docker-compose.yml`, `bus.py` | `BUS_SIGNING_KEY` defaulted empty; HMAC job-envelope verification silently disabled. | Compose hard-fails (`:?`) for frontend & engine; loud `SECURITY WARNING` when bus constructed without a signing key. | **Fixed** |
+| F-2 | **Medium** | `.env`, `.env.example` | Bus credentials undocumented; `.env.example` shipped `TRIVY_REQUIRED=false`. | Added `BUS_PASSWORD`/`BUS_SIGNING_KEY` to both templates; `.env.example` now defaults `TRIVY_REQUIRED=true`. | **Fixed** |
+| F-3 | **Medium** | `.github/dependabot.yml` | Cooldown missing/deviating from OKF §5 (7-day all ecosystems). | `cooldown: default-days: 7` on all four ecosystems. | **Fixed** |
+| F-4 | **Medium** | `.github/workflows/security-governance.yml` | Missing Trivy, ADR gate, `p/secrets`/`p/cwe-top-25`; unpinned scanners. | Added SHA-pinned Trivy fs job + SARIF upload, PR-only ADR Gatekeeper (`scripts/adr_gate.py`), extra rulesets, pinned scanners. | **Fixed** |
+| F-5 | **Low** | repo root | Stray `nul` device-name file broke `git add -A`. | Deleted via `\\?\` extended path. | **Fixed** |
+| F-6 | **Low** | `.gitignore` | Audit/runtime artifacts (PoCs, test keys, transcripts) stageable by `git add -A`. | Ignored `security-scan/`, `piolium/*` (except `piolium/semgrep-rules/`), `.vscode/`, `.trivy-cache/`. | **Fixed** |
+| F-7 | **Info** | 7 app modules | 25 Bandit LOW findings (B107/B110/B112/B404/B603/B607). | Triaged each site; justified `# nosec` annotations. Bandit: **0 findings**. | **Fixed** |
+| T-1 | **Low** | `gatekeeper/tests/test_gatekeeper.py` | Stale tests called `/audit/provenance` without admin token (403). | Tests now send `X-Gatekeeper-Token`, aligned with SEC-11/p8-004. | **Fixed** |
+
+### Verification Status
+
+- **Test Suite** (with `trivy` on PATH): **51 passed, 1 failed** — sole failure requires a live Harbor instance + upstream network (confirmed pre-existing via `git stash` comparison).
+- **Bandit SAST**: **0 findings** (was 25 LOW).
+- **Semgrep SAST** (4 rulesets, `--error --severity ERROR`): **0 findings**.
+- **Trivy 0.77.0 fs scan** (HIGH/CRITICAL, ignore-unfixed): **0 dependency vulnerabilities**; one local-only secret in gitignored `mtls-pki/client.key` (dev mTLS key, never committed).
+- **`pip-audit`**: 0 CVEs in direct dependencies.

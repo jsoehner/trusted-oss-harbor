@@ -1,0 +1,110 @@
+# Custom Semgrep rules for trusted-oss-harbor Phase L3.
+# Targets: KB "Framework Contracts and Hidden Control Channels" + "Domain Attack
+# Modes" custom SAST targets (SSRF, path traversal, auth coverage, weak crypto,
+# bus injection, archive handling, HTML rendering).
+rules:
+  - id: ssrf-oci-realm-url-unvalidated
+    message: >-
+      Upstream-controlled WWW-Authenticate realm URL is fetched without SSRF
+      validation (_validate_http_url). If the upstream registry is
+      attacker-controlled or MITM'd, this enables SSRF from the gatekeeper to
+      arbitrary http/https hosts.
+    severity: WARNING
+    languages: [python]
+    pattern: |
+      realm = $CHALLENGE.get("realm", ...)
+      ...
+      $TOKEN_URL = realm
+      ...
+      $RESP = await $CLIENT.get($TOKEN_URL, ...)
+    metadata:
+      cwe: "CWE-918: Server-Side Request Forgery"
+      kb-slice: "DFD-3 / CFD-4"
+
+  - id: ssrf-follow-redirects-unvalidated-url
+    message: >-
+      httpx client configured with follow_redirects=True. If the initial URL
+      is not validated by _validate_http_url with per-hop re-validation,
+      redirect chains can bypass SSRF host allowlists.
+    severity: INFO
+    languages: [python]
+    pattern: |
+      httpx.AsyncClient(follow_redirects=True, ...)
+    metadata:
+      cwe: "CWE-918: Server-Side Request Forgery"
+      kb-slice: "CFD-4"
+
+  - id: weak-crypto-hash-usage
+    message: >-
+      Weak hash primitive used (MD5/SHA-1). If this is a detection rule table
+      or crypto-risk scanner it is intentional; otherwise replace with
+      SHA-256+.
+    severity: INFO
+    languages: [python]
+    pattern-either:
+      - pattern: hashlib.md5(...)
+      - pattern: hashlib.sha1(...)
+    metadata:
+      cwe: "CWE-327: Use of Broken Crypto Algorithm"
+      kb-slice: "Mode B"
+
+  - id: bus-client-no-auth
+    message: >-
+      Redis/Valkey client created without a password. The job bus is an
+      unauthenticated RPC channel; any container on the bridge network can
+      enqueue privileged engine jobs.
+    severity: WARNING
+    languages: [python]
+    pattern: |
+      $CLIENT = aioredis.from_url($URL, ...)
+    metadata:
+      cwe: "CWE-306: Missing Authentication"
+      kb-slice: "DFD-4 / contract #5"
+
+  - id: subprocess-shell-true
+    message: "subprocess call with shell=True — command injection risk if any argument is attacker-controlled."
+    severity: ERROR
+    languages: [python]
+    pattern: |
+      subprocess.$FUNC(..., shell=True, ...)
+    metadata:
+      cwe: "CWE-78: OS Command Injection"
+
+  - id: archive-extractall
+    message: "Archive extracted to disk without member validation — Zip-Slip / path traversal risk."
+    severity: ERROR
+    languages: [python]
+    pattern-either:
+      - pattern: $TF.extractall(...)
+      - pattern: zipfile.ZipFile(...).extractall(...)
+    metadata:
+      cwe: "CWE-22: Path Traversal"
+
+  - id: html-response-unescaped-fstring
+    message: >-
+      HTML built with f-string interpolation. Verify every interpolated value
+      passes html.escape (or equivalent) before rendering.
+    severity: INFO
+    languages: [python]
+    pattern: |
+      HTMLResponse(f"...{$VAR}...")
+    metadata:
+      cwe: "CWE-79: Cross-Site Scripting"
+      kb-slice: "DFD-5"
+
+  - id: hardcoded-secret-literal
+    message: "Hardcoded secret-like literal in non-test code."
+    severity: WARNING
+    languages: [python]
+    paths:
+      exclude:
+        - "gatekeeper/tests/**"
+        - "**/test_*.py"
+    pattern-either:
+      - pattern: |
+          $VAR = "$SECRET"
+    metavariable-regex:
+      metavariable: $SECRET
+      regex: (?i)(password|passwd|secret|token|api[_-]?key|gatekeeper)[^"']{6,}
+    metadata:
+      cwe: "CWE-798: Hardcoded Credentials"

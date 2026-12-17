@@ -362,7 +362,7 @@ def parse_pem_certificates(data: bytes, source_name: str = "") -> list[dict[str,
         try:
             der = base64.b64decode(b"".join(b64_body.split()), validate=False)
             certs.append(parse_x509_der(der, alias=f"{source_name}#{idx}" if source_name else f"pem#{idx}"))
-        except Exception:
+        except Exception:  # nosec B112 - per-certificate parse resilience; malformed certs are skipped
             continue
     return certs
 
@@ -399,7 +399,7 @@ def parse_jks_certificates(data: bytes) -> list[dict[str, Any]]:
                 pos += cert_len
                 try:
                     certs.append(parse_x509_der(der, alias=alias))
-                except Exception:
+                except Exception:  # nosec B112 - per-certificate parse resilience; malformed certs are skipped
                     continue
         elif tag == 2:  # TrustedCertEntry
             if version == 2:
@@ -411,7 +411,7 @@ def parse_jks_certificates(data: bytes) -> list[dict[str, Any]]:
             pos += cert_len
             try:
                 certs.append(parse_x509_der(der, alias=alias))
-            except Exception:
+            except Exception:  # nosec B112 - per-certificate parse resilience; malformed certs are skipped
                 continue
         else:
             break

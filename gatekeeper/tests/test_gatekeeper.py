@@ -486,7 +486,7 @@ def test_e2e_maven_ingest_scan_sign_and_serve(client: TestClient) -> None:
     assert key_resp.status_code == 200
     assert "BEGIN PGP PUBLIC KEY BLOCK" in key_resp.text
 
-    audit_resp = client.get("/audit/provenance")
+    audit_resp = client.get("/audit/provenance", headers={"X-Gatekeeper-Token": "test-secret-token"})
     assert audit_resp.status_code == 200
     assert audit_resp.json()["count"] == 1
 
@@ -677,7 +677,7 @@ def test_concurrent_parallel_artifact_promotions(client: TestClient) -> None:
         results = list(pool.map(ingest_one, range(6)))
 
     assert results == [200] * 6
-    audit = client.get("/audit/provenance").json()
+    audit = client.get("/audit/provenance", headers={"X-Gatekeeper-Token": "test-secret-token"}).json()
     assert audit["count"] == 6
 
 

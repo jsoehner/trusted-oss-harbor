@@ -1,0 +1,40 @@
+rules:
+  - id: hidden-channel-simulated-cvss-header
+    message: >-
+      X-Simulated-CVSS header injects an attacker-influenced CVSS score into
+      the policy gate. Verify it is honored only when ALLOW_SIMULATED_CVSS is
+      true AND the request is admin-authenticated.
+    severity: INFO
+    languages: [python]
+    pattern: |
+      $HDR: Annotated[$TYPE, Header()] = $DEFAULT
+      ...
+      simulated_cvss=$HDR if $SETTINGS.allow_simulated_cvss else 0.0
+    metadata:
+      cwe: "CWE-284: Improper Access Control"
+      kb-slice: "CFD-2 / contract #2"
+
+  - id: hidden-channel-www-authenticate-read
+    message: >-
+      Reads WWW-Authenticate from an upstream response header and feeds it
+      into token negotiation. Upstream-controlled value; ensure realm URL is
+      validated before fetch.
+    severity: INFO
+    languages: [python]
+    pattern: |
+      $RESP.headers.get("www-authenticate", ...)
+    metadata:
+      cwe: "CWE-20: Improper Input Validation"
+      kb-slice: "DFD-3 / contract #6"
+
+  - id: hidden-channel-accept-header-negotiation
+    message: >-
+      Attacker-controlled Accept header selects the response rendering path.
+      Verify no auth/tenant/routing decision depends on it.
+    severity: INFO
+    languages: [python]
+    pattern: |
+      $ACCEPT = ($REQUEST.headers.get("accept") or "").lower()
+    metadata:
+      cwe: "CWE-20: Improper Input Validation"
+      kb-slice: "CFD-2 / contract #3"
