@@ -11,6 +11,8 @@ from typing import Any
 from defusedxml import ElementTree as ET
 import httpx
 
+from app.http_security import ssrf_safe_get
+
 logger = logging.getLogger("gatekeeper.discovery")
 
 SKIP_DIRS = {
@@ -367,11 +369,14 @@ async def discover_github_projects(
 
     manifest_names = ("pom.xml", "build.gradle", "build.gradle.kts", "requirements.txt", "pyproject.toml", "Dockerfile")
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
-        repos_resp = await client.get(
+    github_allowed = {"api.github.com", "raw.githubusercontent.com", "github.com"}
+    async with httpx.AsyncClient(follow_redirects=False, timeout=20.0) as client:
+        repos_resp = await ssrf_safe_get(
+            client,
             f"https://api.github.com/users/{username}/repos",
             params={"sort": "pushed", "direction": "desc", "per_page": max_repos},
             headers=headers,
+            allowed_hosts=github_allowed,
         )
         if repos_resp.status_code != 200:
             logger.warning("GitHub repo listing failed (%s): HTTP %s", username, repos_resp.status_code)
@@ -388,7 +393,12 @@ async def discover_github_projects(
             for fname in manifest_names:
                 raw_url = f"https://raw.githubusercontent.com/{username}/{repo_name}/{default_branch}/{fname}"
                 try:
-                    resp = await client.get(raw_url, headers=headers)
+                    resp = await ssrf_safe_get(
+                        client,
+                        raw_url,
+                        headers=headers,
+                        allowed_hosts=github_allowed,
+                    )
                     if resp.status_code == 200:
                         manifests[fname] = resp.text
                 except Exception:

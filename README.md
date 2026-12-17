@@ -250,18 +250,31 @@ Every security control in `trusted-oss-harbor` is decoupled behind standard prot
 | :--- | :--- | :--- | :--- |
 | **Perimeter & Access** | **WAN IP Allowlisting** | pfSense 2.9.0 WAN rule + dynamic `github_actions_cidrs` table (`:443` only) | AWS WAF, GCP Cloud Armor, Palo Alto, Cloudflare Zero Trust |
 | **Perimeter & Access** | **TLS 1.3 + Mutual TLS (mTLS)** | pfSense HAProxy + ACME DNS-01 TLS + private `Trusted-OSS-GitHub-Client-CA` + strict path ACLs | Envoy / Istio, F5 BIG-IP, HashiCorp Vault PKI, EJBCA, AD CS |
-| **Perimeter & Access** | **API Gateway & Rate Limiting** | Nginx on Chainguard Wolfi (`limit_req_zone` on `/ingest/` & `/catalog/`) | Kong, Traefik, Apigee, AWS API Gateway |
-| **Perimeter & Access** | **Fail-Closed Admin Auth** | FastAPI `X-Gatekeeper-Token` via `secrets.compare_digest` (HTTP `503` if unset/placeholder) | Entra ID OIDC, Okta, Keycloak, SPIFFE/SPIRE |
-| **Ingestion & Scanning** | **Archive, Zip-Slip & DoS Guard** | Gatekeeper inspector (`MAX_ARTIFACT_BYTES=250 MB` HTTP `413`, 10k-member & 512 MB caps, Zip-Slip/symlink/encrypted-ZIP rejection) | JFrog Artifactory / Sonatype Nexus content policies, OPA admission |
+| **Perimeter & Access** | **API Gateway & Rate Limiting** | Nginx on Chainguard Wolfi (`limit_req_zone` across `/ingest/`, `/catalog/`, `/bom/`, `/homebrew/`, `/maven/`, `/pypi/`, `/v2/`) | Kong, Traefik, Apigee, AWS API Gateway |
+| **Perimeter & Access** | **Fail-Closed Admin Auth & Bus Auth** | FastAPI `X-Gatekeeper-Token` (`secrets.compare_digest`, HTTP `503` if unset), Valkey `--requirepass` (`BUS_PASSWORD`), and HMAC-SHA256 signed job envelopes | Entra ID OIDC, Okta, Keycloak, SPIFFE/SPIRE |
+| **Ingestion & Scanning** | **Archive, Zip-Slip, SSRF & DoS Guard** | Gatekeeper inspector (`MAX_ARTIFACT_BYTES=250 MB` HTTP `413`, 10k-member & 512 MB caps, Zip-Slip/symlink/encrypted-ZIP rejection) + `app/http_security.py` per-hop SSRF redirect & OCI realm validation | JFrog Artifactory / Sonatype Nexus content policies, OPA admission |
 | **Ingestion & Scanning** | **Malware & AV Inspection** | ClamAV 1.5 (`clamd` TCP `INSTREAM :3310` + `freshclam`), fail-closed HTTP `451` | CrowdStrike, Microsoft Defender for Storage, MetaDefender, VirusTotal |
-| **Ingestion & Scanning** | **CVE Gating & Auto-Quarantine** | OSV + Trivy (`trivy fs`, `TRIVY_REQUIRED`) + NVD H2 (`CVSS >= 7.0` -> `451`, `ALLOW_SIMULATED_CVSS=false`); hourly `oss-engine` rescan auto-quarantines & tags clean `latest` | Snyk, JFrog Xray, Sonatype IQ, Wiz, Anchore Grype |
-| **Integrity & BOMs** | **Dual Classical + PQC Signing** | GPG RSA-3072 (`.asc`) + NIST FIPS 204 ML-DSA-65 (`.mldsa65`) + SHA-256/384/512; read-time & client verification | Sigstore Cosign, Thales Luna HSM, AWS KMS/CloudHSM, Notary/Notation |
+| **Ingestion & Scanning** | **CVE Gating & Auto-Quarantine** | OSV + Trivy (`trivy fs`, `TRIVY_REQUIRED=true` fail-closed default) + NVD H2 (`CVSS >= 7.0` -> `451`, `ALLOW_SIMULATED_CVSS=false`); hourly `oss-engine` rescan auto-quarantines & tags clean `latest` | Snyk, JFrog Xray, Sonatype IQ, Wiz, Anchore Grype |
+| **Integrity & BOMs** | **Dual Classical + PQC Signing** | GPG RSA-3072 (`.asc`, `GPG_ALLOW_AUTOGEN=false` in prod) + NIST FIPS 204 ML-DSA-65 (`.mldsa65`) + SHA-256/384/512; read-time verification on OCI blobs & Homebrew HITs | Sigstore Cosign, Thales Luna HSM, AWS KMS/CloudHSM, Notary/Notation |
 | **Integrity & BOMs** | **Signed SBOM/CBOM & OCI 1.1** | Pure-Python `app/bom_generator.py` emitting dual-signed CycloneDX 1.6 `.sbom.cdx.json`/`.cbom.cdx.json` (`VERIFIED_INERT`), `/bom/lookup`, `/bom/batch`, OCI 1.1 Referrers | Syft, cdxgen, Dependency-Track, ORAS + Harbor, GitHub Attestations |
 | **Integrity & BOMs** | **Tamper-Evident Provenance** | Append-only `audit/provenance.jsonl` signed with instance-unique `0o600` HMAC-SHA384 key (`PROVENANCE_HMAC_KEY`) + paginated `/audit/provenance` & `activity.jsonl` | Sigstore Rekor, Splunk, Datadog, Microsoft Sentinel, WORM Object Lock |
 | **Runtime & Storage** | **Zero-CVE Least-Privilege Runtime** | Chainguard Wolfi multi-stage build (no `pip`/build tools), non-root `uid 10001`, `0o700` key dirs, Valkey worker isolation | Distroless, Red Hat UBI Minimal, Kubernetes `restricted` PSS, gVisor |
 | **Runtime & Storage** | **Immutable Storage & TTL GC** | TrueNAS SCALE Native ZFS (`Pool1/trusted-oss-data`: LZ4, 500 GiB quota, daily 30d snapshots) + 90-day Inactivity-TTL GC (`audit/last_accessed.json`) | AWS S3 Object Lock + Lifecycle, Azure Immutable Blob, NetApp ONTAP, Ceph |
 | **Governance & Alerting** | **Security Advisories, Digests & CI Gates** | Real-time Vulnerability Advisory Center (`/catalog/advisories`, `.rss`, `/dashboard`), HMAC-signed webhooks (`VULN_ALERT_WEBHOOK_URL`), Daily Standardized HTML Digest ([ADR 0009](docs/adr/0009-standardized-html-email-notifications.md), [SecADR 0011](docs/adr/0011-security-assessment-remediation-and-governance.md), [ADR 0019](docs/adr/0019-two-phase-remediation-and-clean-only-digest-recommendations.md)) pairing vulnerable versions exclusively with verified CLEAN upgrades, and automated Gitleaks/Bandit/Semgrep CI ([SECURITY_POSTURE.md](SECURITY_POSTURE.md)) | PagerDuty, Slack, Microsoft Teams, ServiceNow, Opsgenie |
 
+
+---
+
+## Recent Architectural Decision Records (ADRs)
+
+Full catalog: [`docs/adr/README.md`](docs/adr/README.md) (22 ADRs) · Security posture: [`SECURITY_POSTURE.md`](SECURITY_POSTURE.md)
+
+| ADR | Title | Status | Date |
+| :--- | :--- | :--- | :--- |
+| [0022](docs/adr/0022-piolium-balanced-security-assessment-remediation.md) | Piolium Balanced Security Assessment Remediation & Defense-in-Depth Hardening | Accepted | 2026-12-16 |
+| [0021](docs/adr/0021-hardening-unauthenticated-api-surface-and-removing-debug-channels.md) | Hardening Unauthenticated API Surface and Removing Debug Channels | Accepted | 2026-12-16 |
+| [0020](docs/adr/0020-single-container-nas-pacing-and-clamav-rescan-budgeting.md) | Single-Container NAS Resource Pacing, O(N) Scan-Report Backfill & ClamAV Rescan Budgeting | Accepted | 2026-12-14 |
+| [0019](docs/adr/0019-two-phase-remediation-and-clean-only-digest-recommendations.md) | Two-Phase Remediation Quarantine & CLEAN-Only Digest/Advisory Recommendations | Accepted | 2026-12-14 |
 
 ---
 

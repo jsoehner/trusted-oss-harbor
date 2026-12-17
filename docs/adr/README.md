@@ -23,3 +23,4 @@
 | [0019](0019-two-phase-remediation-and-clean-only-digest-recommendations.md) | Two-Phase Remediation Quarantine & CLEAN-Only Digest/Advisory Recommendations | Accepted | 2026-12-14 |
 | [0020](0020-single-container-nas-pacing-and-clamav-rescan-budgeting.md) | Single-Container NAS Resource Pacing, O(N) Scan-Report Backfill & ClamAV Rescan Budgeting | Accepted | 2026-12-14 |
 | [0021](0021-hardening-unauthenticated-api-surface-and-removing-debug-channels.md) | Hardening Unauthenticated API Surface and Removing Debug Channels | Accepted | 2026-12-16 |
+| [0022](0022-piolium-balanced-security-assessment-remediation.md) | Piolium Balanced Security Assessment Remediation & Defense-in-Depth Hardening | Accepted | 2026-12-16 |

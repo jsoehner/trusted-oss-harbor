@@ -5,12 +5,15 @@ import datetime
 import hmac
 import hashlib
 import json
+import logging
 import os
 import subprocess
 from pathlib import Path
 from typing import Any, Tuple
 
 from dilithium_py.dilithium import Dilithium3  # NIST FIPS 204 ML-DSA-65
+
+logger = logging.getLogger("gatekeeper.signer")
 
 
 class SigningError(RuntimeError):
@@ -142,6 +145,8 @@ def ensure_gpg_signing_key(
     public_keys_dir: Path,
     key_name: str = "Trusted OSS Supply Chain Authority",
     key_email: str = "oss-signing@the-techy.com",
+    passphrase: str = "",
+    allow_autogen: bool = True,
 ) -> Path:
     """Ensure a GPG signing key exists in gnupghome and export trusted-oss-pubkey.asc."""
     gnupghome.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -158,8 +163,31 @@ def ensure_gpg_signing_key(
         check=False,
     )
     if "sec:" not in list_proc.stdout:
+        if not allow_autogen:
+            raise SigningError(
+                f"No GPG signing key provisioned for {key_email} in {gnupghome} and "
+                "GPG_ALLOW_AUTOGEN=false; provision a signing key before starting in production."
+            )
+        gen_cmd = ["gpg", "--batch", "--generate-key"]
+        if passphrase:
+            protection_line = f"Passphrase: {passphrase}\n"
+            gen_cmd = ["gpg", "--batch", "--pinentry-mode", "loopback", "--generate-key"]
+            logger.warning(
+                "Auto-generating passphrase-protected GPG signing key for %s in %s "
+                "(provision a dedicated key and set GPG_ALLOW_AUTOGEN=false for production).",
+                key_email,
+                gnupghome,
+            )
+        else:
+            protection_line = "%no-protection\n"
+            logger.warning(
+                "SECURITY WARNING: Auto-generating unprotected GPG signing key for %s in %s "
+                "without passphrase (set GPG_PASSPHRASE and GPG_ALLOW_AUTOGEN=false in production).",
+                key_email,
+                gnupghome,
+            )
         batch_spec = (
-            "%no-protection\n"
+            f"{protection_line}"
             "Key-Type: RSA\n"
             "Key-Length: 3072\n"
             f"Name-Real: {key_name}\n"
@@ -168,7 +196,7 @@ def ensure_gpg_signing_key(
             "%commit\n"
         )
         gen_proc = subprocess.run(
-            ["gpg", "--batch", "--generate-key"],
+            gen_cmd,
             input=batch_spec,
             env=env,
             capture_output=True,

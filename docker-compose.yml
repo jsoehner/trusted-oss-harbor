@@ -21,7 +21,7 @@ services:
       - oss-trust-net
 
   harbor-scanner-clamav:
-    image: ghcr.io/antonagrarov/harbor-scanner-clamav:latest
+    image: ${HARBOR_SCANNER_CLAMAV_IMAGE:-ghcr.io/antonagrarov/harbor-scanner-clamav:v0.2.0}
     container_name: harbor-scanner-clamav
     restart: unless-stopped
     depends_on:
@@ -39,11 +39,13 @@ services:
     image: valkey/valkey:8-alpine
     container_name: oss-bus
     restart: unless-stopped
-    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    environment:
+      BUS_PASSWORD: ${BUS_PASSWORD:?BUS_PASSWORD must be set}
+    command: ["sh", "-c", "exec valkey-server --save '' --appendonly no --requirepass \"$$BUS_PASSWORD\""]
     expose:
       - "6379"
     healthcheck:
-      test: ["CMD", "valkey-cli", "ping"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$BUS_PASSWORD\" valkey-cli ping"]
       interval: 10s
       timeout: 3s
       retries: 5
@@ -62,6 +64,10 @@ services:
     environment:
       GATEKEEPER_ROLE: frontend
       BUS_URL: redis://oss-bus:6379/0
+      BUS_PASSWORD: ${BUS_PASSWORD:?BUS_PASSWORD must be set}
+      BUS_SIGNING_KEY: ${BUS_SIGNING_KEY:-}
+      TRIVY_REQUIRED: ${TRIVY_REQUIRED:-true}
+      GPG_ALLOW_AUTOGEN: ${GPG_ALLOW_AUTOGEN:-false}
       OSS_DATA_ROOT: /data/trusted-oss
       CLAMAV_HOST: clamav
       CLAMAV_PORT: "3310"
@@ -119,6 +125,10 @@ services:
     environment:
       GATEKEEPER_ROLE: engine
       BUS_URL: redis://oss-bus:6379/0
+      BUS_PASSWORD: ${BUS_PASSWORD:?BUS_PASSWORD must be set}
+      BUS_SIGNING_KEY: ${BUS_SIGNING_KEY:-}
+      TRIVY_REQUIRED: ${TRIVY_REQUIRED:-true}
+      GPG_ALLOW_AUTOGEN: ${GPG_ALLOW_AUTOGEN:-false}
       ENGINE_MAX_CONCURRENCY: ${ENGINE_MAX_CONCURRENCY:-2}
       CVE_RESCAN_INTERVAL_SECONDS: ${CVE_RESCAN_INTERVAL_SECONDS:-3600}
       OSS_DATA_ROOT: /data/trusted-oss

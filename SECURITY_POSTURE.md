@@ -49,3 +49,26 @@ A full-lifecycle security assessment of `trusted-oss-harbor` identified **13 sec
 | SEC-14 | **SSRF & Redirect Guard** | CWE-918 | `gatekeeper/app/main.py` | Enforced operator-derived upstream host allowlist, non-global IP / DNS rebinding rejection, credential-in-URL rejection, and per-hop HTTP 30x redirect re-validation in `_validate_http_url()` and `_stream_download_to_file()`. | **Fixed** |
 | SEC-15 | **Gateway Rate Limiting** | CWE-770 | `config/nginx/appliance-gateway.conf` | Applied the previously unused `gatekeeper_pull` (`30r/s`, `burst=60`) rate-limit zone across `/maven/`, `/pypi/`, `/v2/`, `/bom/`, `/keys/`, and `/audit/`, and `gatekeeper_admin` (`10r/s`, `burst=5`) to `/oci/` and `/jobs`. | **Fixed** |
 | SEC-16 | **SAST Signal Hygiene** | CWE-79 (FP) | `gatekeeper/app/notifications.py` | Explicitly normalized `safe_hours = html.escape(str(int(hours)))` and removed `+ "".join(ev_rows)` string concatenation in `render_daily_digest_html()`. | **Fixed** |
+
+---
+
+## Follow-Up Piolium Balanced Security Assessment (2026-12-16)
+
+- **Assessment Date**: 2026-12-16
+- **Methodology**: Piolium Balanced Security Audit (Adversarial Ideator / Devil's-Advocate / Synthesizer chamber review + Semgrep custom rules + manual source-to-sink verification)
+- **Architectural Record**: [SecADR-0022](docs/adr/0022-piolium-balanced-security-assessment-remediation.md)
+- **Result**: **11 valid defects** (`3 High`, `5 Medium`, `3 Low`, `p8-001`..`p8-011`) identified and **all 11 remediated** with regression coverage in `gatekeeper/tests/test_piolium_security_fixes.py`.
+
+| ID | Severity | CWE | Component | Defect Summary | Remediation | Status |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| p8-001 | **High** | CWE-306 / CWE-862 | `bus.py`, `docker-compose.yml` | Unauthenticated Valkey job bus allowed privileged engine job injection (`gc`, `warm`, `remediate`). | Added `BUS_PASSWORD` (`--requirepass`), HMAC-SHA256 job envelope signing/verification, and `ALLOWED_JOB_TYPES` allowlist. | **Fixed** |
+| p8-002 | **High** | CWE-918 | `gatekeeper/app/main.py` | `_acquire_oci_bearer_token()` fetched upstream-controlled `WWW-Authenticate` `realm` URL without `_validate_http_url()`. | Added `_validate_http_url()` + per-hop `ssrf_safe_get()` validation on `realm` token exchange. | **Fixed** |
+| p8-003 | **High** | CWE-636 | `config.py`, `scanner.py` | `TRIVY_REQUIRED=false` default caused fail-open CVE gating when `trivy` binary was absent. | Defaulted `TRIVY_REQUIRED=true` (fail closed); explicit opt-out labels unscanned artifacts `UNSCANNED (...)` with warning log. | **Fixed** |
+| p8-004 | **Medium** | CWE-770 | `gatekeeper/app/main.py` | Unauthenticated disk-walk and `verify_signatures=true` crypto amplification on `/catalog/vulnerabilities` and advisory feeds. | Gated `verify_signatures=true` with `require_admin_token()`, added O(1)-invalidated 15s TTL cache, and bounded advisory `limit <= 500`. | **Fixed** |
+| p8-005 | **Medium** | CWE-353 / CWE-347 | `gatekeeper/app/main.py` | Homebrew HIT path served cached bottles without signature re-verification. | Added `_verify_homebrew_bottle_integrity()` verifying `.asc` and `.mldsa65` on both HIT branches (HTTP 403 on tamper). | **Fixed** |
+| p8-006 | **Medium** | CWE-918 | `http_security.py`, `main.py`, `remediation.py`, `virtual_repo.py`, `discovery.py` | Six upstream fetch clients used `follow_redirects=True` without per-hop SSRF validation. | Switched to `follow_redirects=False` with shared per-hop SSRF-validated `ssrf_safe_get()` / `ssrf_safe_stream()`. | **Fixed** |
+| p8-007 | **Medium** | CWE-1104 | `docker-compose.yml`, `config/truenas/docker-compose.yml` | Mutable `:latest` image tags in deployment manifests. | Pinned explicit version tags (`v0.2.0`, `1.7.0`) in both compose files. | **Fixed** |
+| p8-008 | **Medium** | CWE-693 / CWE-770 | `config/truenas/docker-compose.yml` | TrueNAS compose omitted required admin token, strict Trivy/GPG defaults, and bind restriction. | Required `GATEKEEPER_ADMIN_TOKEN`, enabled `TRIVY_REQUIRED=true` and `GPG_ALLOW_AUTOGEN=false`, and defaulted bind to `127.0.0.1:8080`. | **Fixed** |
+| p8-009 | **Low** | CWE-770 | `oss-gateway.conf`, `appliance-gateway.conf` | Missing `limit_req` on `/homebrew/` and `/bom/` locations. | Added `limit_req` zones across `/homebrew/`, `/bom/`, and remaining gateway routes in both configs. | **Fixed** |
+| p8-010 | **Low** | CWE-770 | `gatekeeper/app/main.py` | Unbounded `scan_roots` list in `DiscoverRequest` / `WarmRequest`. | Capped `scan_roots` (`max_length=20`), bounded `max_projects` (`1..200`), and enforced `WORKSPACE_SCAN_ROOTS` containment. | **Fixed** |
+| p8-011 | **Low** | CWE-321 / CWE-311 | `signer.py`, `config.py` | GPG signing key silently auto-generated with `%no-protection` when unprovisioned. | Added `GPG_ALLOW_AUTOGEN` guard (`false` in prod manifests), passphrase-protected autogen support, and loud warning log. | **Fixed** |

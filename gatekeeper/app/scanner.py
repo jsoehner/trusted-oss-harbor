@@ -513,7 +513,7 @@ async def evaluate_artifact_security(
     package_ecosystem: str = "",
     package_name: str = "",
     package_version: str = "",
-    trivy_required: bool = False,
+    trivy_required: bool = True,
 ) -> ScanVerdict:
     """Run Antivirus and High/Critical CVE threshold gates on a staged artifact."""
     av_ok, av_status = await scan_with_clamd_instream(
@@ -537,6 +537,7 @@ async def evaluate_artifact_security(
     scanner_notes: list[str] = []
 
     mode = (cve_scanner_mode or "auto").lower()
+    trivy_skip_note = ""
     if mode in {"auto", "trivy"}:
         ran_trivy, trivy_cvss, trivy_cves, trivy_note = await scan_with_trivy(file_path)
         if ran_trivy:
@@ -544,6 +545,11 @@ async def evaluate_artifact_security(
             detected_cves.extend(trivy_cves)
             scanner_notes.append(trivy_note)
         elif trivy_required:
+            logger.error(
+                "Vulnerability gate failed closed for %s: Trivy required but unavailable (%s)",
+                file_path.name,
+                trivy_note,
+            )
             return ScanVerdict(
                 passed=False,
                 clamav_status=av_status,
@@ -551,6 +557,13 @@ async def evaluate_artifact_security(
                 max_cvss=effective_cvss,
                 reason=f"Vulnerability gate failed closed: Trivy required but unavailable ({trivy_note})",
                 clamav_db_version=clamav_db_version,
+            )
+        else:
+            trivy_skip_note = trivy_note
+            logger.warning(
+                "CVE gate warning for %s: Trivy unavailable (%s) and TRIVY_REQUIRED=false; continuing without Trivy",
+                file_path.name,
+                trivy_note,
             )
 
     if mode in {"auto", "osv"} and package_ecosystem and package_name and package_version:
@@ -577,10 +590,14 @@ async def evaluate_artifact_security(
         )
 
     note_suffix = f" [{','.join(scanner_notes)}]" if scanner_notes else ""
+    if mode in {"auto", "trivy"} and not scanner_notes and trivy_skip_note:
+        cve_status_label = f"UNSCANNED ({trivy_skip_note})"
+    else:
+        cve_status_label = f"CLEAN (max CVSS {effective_cvss:.1f} < {cvss_threshold:.1f}){note_suffix}"
     return ScanVerdict(
         passed=True,
         clamav_status=av_status,
-        cve_status=f"CLEAN (max CVSS {effective_cvss:.1f} < {cvss_threshold:.1f}){note_suffix}",
+        cve_status=cve_status_label,
         max_cvss=effective_cvss,
         reason="OK",
         cve_ids=tuple(detected_cves),

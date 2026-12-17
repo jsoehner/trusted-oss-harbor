@@ -6,9 +6,11 @@ import html
 import re
 from html.parser import HTMLParser
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 import httpx
+
+from app.http_security import ssrf_safe_get
 
 OCI_REGISTRY_ALIASES: dict[str, str] = {
     "chainguard-cache": "https://cgr.dev",
@@ -120,11 +122,21 @@ async def fetch_upstream_pypi_distributions(
     headers = {
         "Accept": "application/vnd.pypi.simple.v1+json, text/html;q=0.9",
     }
-    async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
+    configured_hosts = {
+        (urlparse(u).hostname or "").lower().rstrip(".")
+        for u in upstream_simple_urls
+        if urlparse(u).hostname
+    }
+    async with httpx.AsyncClient(follow_redirects=False, timeout=30.0) as client:
         for base_url in upstream_simple_urls:
             index_url = f"{base_url.rstrip('/')}/{norm_pkg}/"
             try:
-                resp = await client.get(index_url, headers=headers)
+                resp = await ssrf_safe_get(
+                    client,
+                    index_url,
+                    headers=headers,
+                    configured_hosts=configured_hosts,
+                )
             except Exception:
                 continue
             if resp.status_code != 200:

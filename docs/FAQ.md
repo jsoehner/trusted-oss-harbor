@@ -576,5 +576,26 @@ curl -fsSL -H "X-Gatekeeper-Token: ${TOKEN}" \
   "http://oss.jsigroup.local:8080/catalog/status" | jq
 ```
 
-**Note**: The public advisory feed (`/catalog/advisories`, `/catalog/vulnerabilities`) remains unauthenticated for CI/CD integration and developer visibility. Only internal operational and audit endpoints require the token.
+**Note**: The public advisory feed (`/catalog/advisories`, `/catalog/vulnerabilities`) remains unauthenticated for CI/CD integration and developer visibility (with a 15s O(1)-invalidated cache and `verify_signatures=true` gated behind `X-Gatekeeper-Token`). Only internal operational and audit endpoints require the token.
+
+---
+
+## 14. What changed in the Piolium security hardening update (SecADR-0022), and how do I configure `BUS_PASSWORD`, `TRIVY_REQUIRED`, and `GPG_ALLOW_AUTOGEN`?
+
+Per [SecADR 0022](adr/0022-piolium-balanced-security-assessment-remediation.md), `trusted-oss-harbor` now enforces **fail-closed defaults** across the Valkey job bus, Trivy CVE gate, outbound SSRF redirects, Homebrew HIT verification, and GPG key provisioning:
+
+```mermaid
+flowchart LR
+    FE["oss-frontend"] -->|"BUS_PASSWORD + HMAC-SHA256"| Bus["oss-bus (Valkey --requirepass)"]
+    Bus -->|"Verify sig + ALLOWED_JOB_TYPES"| Eng["oss-engine"]
+    FE & Eng -->|"follow_redirects=False\nper-hop validate_http_url"| Up["Upstream Registries"]
+    FE & Eng -->|"TRIVY_REQUIRED=true"| Trivy["Trivy CVE Gate (fail-closed)"]
+    FE -->|"Re-verify .asc + .mldsa65"| HB["Homebrew HIT Response"]
+```
+
+- **Valkey Job Bus (`BUS_PASSWORD` / `BUS_SIGNING_KEY`)**: Multi-container deployments (`docker-compose.yml`) now require `BUS_PASSWORD` in `.env` so `oss-bus` runs with `--requirepass`. Every enqueued job is also HMAC-SHA256 signed (using `BUS_SIGNING_KEY`, or falling back to `GATEKEEPER_ADMIN_TOKEN`), and unsigned/forged jobs or unknown `job_type` values are rejected by `oss-engine`.
+- **Fail-Closed Trivy CVE Gate (`TRIVY_REQUIRED=true`)**: `TRIVY_REQUIRED` now defaults to `true` so artifacts are never silently promoted as `CLEAN` when `trivy` is absent. In local dev environments without `trivy`, set `TRIVY_REQUIRED=false` explicitly — unscanned artifacts will be labeled `UNSCANNED (TRIVY_NOT_INSTALLED)` instead of `CLEAN`.
+- **GPG Key Provisioning (`GPG_ALLOW_AUTOGEN=false` in production)**: Both `docker-compose.yml` and `config/truenas/docker-compose.yml` default `GPG_ALLOW_AUTOGEN=false` so production deployments fail closed if no signing key is provisioned (`make generate-keys`). For local dev/testing, set `GPG_ALLOW_AUTOGEN=true` (and optionally `GPG_PASSPHRASE` to generate a passphrase-protected key).
+- **Catalog Signature Verification & Homebrew HIT Integrity**: Passing `?verify_signatures=true` on `GET /catalog/vulnerabilities` now requires `X-Gatekeeper-Token`, and cached Homebrew bottles (`/homebrew/bottles/*`) re-verify their detached `.asc`/`.mldsa65` signatures on every HIT (returning `HTTP 403` on tamper).
+
 

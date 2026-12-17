@@ -21,7 +21,7 @@ import uuid
 import httpx
 from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request, UploadFile, File
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, PlainTextResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.activity import append_activity_event, read_activity_events
 from app.advisories import (
@@ -39,6 +39,7 @@ from app.bom_generator import (
 from app.crypto_risk import RISK_LEVEL_ORDER, extract_cbom_risk_summary
 from app.bus import BaseJobBus, create_job_bus
 from app.config import Settings
+from app.http_security import ssrf_safe_get, ssrf_safe_stream
 from app.discovery import (
     discover_github_projects,
     discover_local_projects,
@@ -333,6 +334,8 @@ def initialize_storage_and_keys(settings: Settings) -> Path:
         public_keys_dir=settings.public_keys_dir,
         key_name=settings.gpg_key_name,
         key_email=settings.gpg_key_email,
+        passphrase=settings.gpg_passphrase,
+        allow_autogen=settings.gpg_allow_autogen,
     )
 
 
@@ -450,7 +453,11 @@ def get_job_bus(app_instance: FastAPI, settings: Settings) -> BaseJobBus:
     """Lazily create and attach the message bus instance to app.state."""
     bus = getattr(app_instance.state, "job_bus", None)
     if bus is None:
-        bus = create_job_bus(settings.bus_url)
+        bus = create_job_bus(
+            settings.bus_url,
+            password=settings.bus_password,
+            signing_key=settings.bus_signing_key or settings.gatekeeper_admin_token,
+        )
         app_instance.state.job_bus = bus
     return bus
 
@@ -752,10 +759,10 @@ def _raise_if_quarantined(
 class DiscoverRequest(BaseModel):
     """Optional parameters for dynamic project component discovery."""
 
-    scan_roots: list[str] | None = None
+    scan_roots: list[str] | None = Field(default=None, max_length=20)
     include_github: bool = False
     github_username: str | None = None
-    max_projects: int = 30
+    max_projects: int = Field(default=30, ge=1, le=200)
     save_to_catalog: bool = True
     warm: bool = False
     ecosystems: list[str] | None = None
@@ -766,10 +773,10 @@ class WarmRequest(BaseModel):
     """Optional parameters for dynamic catalog warming."""
 
     discover: bool = False
-    scan_roots: list[str] | None = None
+    scan_roots: list[str] | None = Field(default=None, max_length=20)
     include_github: bool = False
     github_username: str | None = None
-    max_projects: int = 30
+    max_projects: int = Field(default=30, ge=1, le=200)
     ecosystems: list[str] | None = None
     concurrency: int | None = None
 
@@ -1141,7 +1148,7 @@ async def _acquire_oci_bearer_token(
     repo_path: str,
     www_authenticate: str,
 ) -> str:
-    """Exchange an OCI 401 Bearer challenge for a pull token."""
+    """Exchange an OCI 401 Bearer challenge for a pull token with SSRF validation."""
     challenge = _parse_www_authenticate_bearer(www_authenticate)
     realm = challenge.get("realm", "")
     token_params: dict[str, str] = {}
@@ -1154,7 +1161,12 @@ async def _acquire_oci_bearer_token(
         token_url = f"{base}/token"
         token_params["scope"] = f"repository:{repo_path}:pull"
 
-    token_resp = await client.get(token_url, params=token_params)
+    base_host = (urlparse(base).hostname or "").lower().rstrip(".")
+    configured = {base_host} if base_host else set()
+    _validate_http_url(token_url, configured_hosts=configured)
+    token_resp = await ssrf_safe_get(
+        client, token_url, params=token_params, configured_hosts=configured
+    )
     if token_resp.status_code == 200:
         token_json = token_resp.json()
         return str(token_json.get("token") or token_json.get("access_token") or "")
@@ -1167,17 +1179,23 @@ async def fetch_upstream_oci_manifest(
     """Fetch an OCI manifest/index from upstream (Chainguard, Docker Hub, GHCR, Quay) with Bearer token support."""
     base = upstream_base_url.rstrip("/")
     manifest_url = f"{base}/v2/{repo_path}/manifests/{reference}"
+    base_host = (urlparse(base).hostname or "").lower().rstrip(".")
+    configured = {base_host} if base_host else set()
     headers = {"Accept": OCI_ACCEPT_HEADER}
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as client:
-        resp = await client.get(manifest_url, headers=headers)
+    async with httpx.AsyncClient(follow_redirects=False, timeout=60.0) as client:
+        resp = await ssrf_safe_get(
+            client, manifest_url, headers=headers, configured_hosts=configured
+        )
         if resp.status_code == 401:
             token = await _acquire_oci_bearer_token(
                 client, base, repo_path, resp.headers.get("www-authenticate", "")
             )
             if token:
                 headers["Authorization"] = f"Bearer {token}"
-                resp = await client.get(manifest_url, headers=headers)
+                resp = await ssrf_safe_get(
+                    client, manifest_url, headers=headers, configured_hosts=configured
+                )
 
         if resp.status_code != 200:
             raise HTTPException(
@@ -1201,12 +1219,14 @@ async def fetch_upstream_oci_layers_for_bom(
         return []
 
     base = upstream_base_url.rstrip("/")
+    base_host = (urlparse(base).hostname or "").lower().rstrip(".")
+    configured = {base_host} if base_host else set()
     headers = {"Accept": OCI_ACCEPT_HEADER}
     layer_paths: list[Path] = []
     staging_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=90.0) as client:
+        async with httpx.AsyncClient(follow_redirects=False, timeout=90.0) as client:
             # Resolve multi-arch OCI Image Index to target platform manifest
             if isinstance(doc.get("manifests"), list) and doc["manifests"]:
                 chosen = None
@@ -1233,14 +1253,18 @@ async def fetch_upstream_oci_layers_for_bom(
                 if not plat_digest.startswith("sha256:"):
                     return []
                 plat_url = f"{base}/v2/{repo_path}/manifests/{plat_digest}"
-                resp = await client.get(plat_url, headers=headers)
+                resp = await ssrf_safe_get(
+                    client, plat_url, headers=headers, configured_hosts=configured
+                )
                 if resp.status_code == 401:
                     token = await _acquire_oci_bearer_token(
                         client, base, repo_path, resp.headers.get("www-authenticate", "")
                     )
                     if token:
                         headers["Authorization"] = f"Bearer {token}"
-                        resp = await client.get(plat_url, headers=headers)
+                        resp = await ssrf_safe_get(
+                            client, plat_url, headers=headers, configured_hosts=configured
+                        )
                 if resp.status_code != 200:
                     return []
                 doc = resp.json()
@@ -1262,14 +1286,18 @@ async def fetch_upstream_oci_layers_for_bom(
                     )
                     continue
                 blob_url = f"{base}/v2/{repo_path}/blobs/{ldigest}"
-                resp = await client.get(blob_url, headers=headers)
+                resp = await ssrf_safe_get(
+                    client, blob_url, headers=headers, configured_hosts=configured
+                )
                 if resp.status_code == 401:
                     token = await _acquire_oci_bearer_token(
                         client, base, repo_path, resp.headers.get("www-authenticate", "")
                     )
                     if token:
                         headers["Authorization"] = f"Bearer {token}"
-                        resp = await client.get(blob_url, headers=headers)
+                        resp = await ssrf_safe_get(
+                            client, blob_url, headers=headers, configured_hosts=configured
+                        )
                 if resp.status_code != 200:
                     continue
                 if total_bytes + len(resp.content) > settings.oci_bom_max_layer_bytes:
@@ -1310,7 +1338,9 @@ async def _fetch_oci_bearer_token(
     base_host = (urlparse(base).hostname or "").lower().rstrip(".")
     configured = {base_host} if base_host else set()
     _validate_http_url(token_url, configured_hosts=configured)
-    token_resp = await client.get(token_url, params=token_params)
+    token_resp = await ssrf_safe_get(
+        client, token_url, params=token_params, configured_hosts=configured
+    )
     if token_resp.status_code == 200:
         token_json = token_resp.json()
         return token_json.get("token") or token_json.get("access_token") or ""
@@ -1336,7 +1366,9 @@ async def fetch_upstream_oci_blob(
     staged_file.parent.mkdir(parents=True, exist_ok=True)
 
     async def _stream_once(client: httpx.AsyncClient, headers: dict[str, str]) -> tuple[int, str]:
-        async with client.stream("GET", blob_url, headers=headers) as resp:
+        async with ssrf_safe_stream(
+            client, blob_url, headers=headers, configured_hosts=configured
+        ) as resp:
             if resp.status_code == 401:
                 www_auth = resp.headers.get("www-authenticate", "")
                 token = await _fetch_oci_bearer_token(client, base, repo_path, www_auth)
@@ -1380,7 +1412,7 @@ async def fetch_upstream_oci_blob(
                 )
             return 200, ""
 
-    async with httpx.AsyncClient(follow_redirects=True, timeout=120.0) as client:
+    async with httpx.AsyncClient(follow_redirects=False, timeout=120.0) as client:
         headers: dict[str, str] = {}
         status_code, token = await _stream_once(client, headers)
         if status_code == 401 and token:
@@ -2087,11 +2119,29 @@ async def _build_dynamic_catalog(
     if settings.seed_catalog_path.exists():
         base_catalog = json.loads(settings.seed_catalog_path.read_text(encoding="utf-8"))
 
+    allowed_bases = [
+        Path(r.strip()).resolve()
+        for r in settings.workspace_scan_roots.split(",")
+        if r.strip()
+    ]
     roots: list[Path] = []
     if scan_roots:
-        roots = [Path(r) for r in scan_roots if r]
-    elif settings.workspace_scan_roots:
-        roots = [Path(r.strip()) for r in settings.workspace_scan_roots.split(",") if r.strip()]
+        if len(scan_roots) > 20:
+            raise ValueError("scan_roots cannot exceed 20 entries")
+        for r in scan_roots:
+            if not r:
+                continue
+            resolved_root = Path(r).resolve()
+            if allowed_bases and not any(
+                resolved_root == base or resolved_root.is_relative_to(base)
+                for base in allowed_bases
+            ):
+                raise ValueError(
+                    f"Requested scan_root {r!r} is outside allowed WORKSPACE_SCAN_ROOTS"
+                )
+            roots.append(resolved_root)
+    elif allowed_bases:
+        roots = allowed_bases
 
     discovered: dict[str, Any] = {}
     if roots:
@@ -2674,14 +2724,50 @@ def _build_component_history(
     return sorted(grouped.values(), key=lambda b: (b["ecosystem"], b["component"]))
 
 
+_CATALOG_VULN_CACHE_TTL_SECONDS = 15.0
+_CATALOG_VULN_CACHE_MAX_ENTRIES = 64
+_CATALOG_VULN_CACHE: dict[tuple[Any, ...], tuple[float, dict[str, Any]]] = {}
+
+
+def _catalog_fs_fingerprint(settings: Settings) -> tuple[int, int]:
+    """Cheap O(1) stat fingerprint to invalidate the catalog disk-walk cache on writes."""
+    prov_mtime = 0
+    quar_mtime = 0
+    try:
+        prov_mtime = settings.provenance_log_path.stat().st_mtime_ns
+    except OSError:
+        pass
+    try:
+        quar_mtime = settings.quarantine_dir.stat().st_mtime_ns
+    except OSError:
+        pass
+    return prov_mtime, quar_mtime
+
+
 @app.get("/catalog/vulnerabilities")
 async def get_catalog_vulnerabilities(
     settings: Annotated[Settings, Depends(get_settings)],
     ecosystem: str | None = None,
     components: str | None = None,
     verify_signatures: bool = False,
+    x_gatekeeper_token: Annotated[str | None, Header()] = None,
 ) -> dict[str, Any]:
     """Return all cached components on disk with per-version signature, CVE status, and caching history."""
+    if verify_signatures:
+        require_admin_token(x_gatekeeper_token, settings)
+
+    cache_key = (
+        str(settings.oss_data_root),
+        ecosystem or "",
+        components or "",
+        bool(verify_signatures),
+        _catalog_fs_fingerprint(settings),
+    )
+    now_mono = time.monotonic()
+    cached_entry = _CATALOG_VULN_CACHE.get(cache_key)
+    if cached_entry is not None and (now_mono - cached_entry[0]) < _CATALOG_VULN_CACHE_TTL_SECONDS:
+        return cached_entry[1]
+
     eco_filters = _parse_ecosystem_filter(ecosystem)
     comp_filters = _parse_component_filter(components)
     provenance_map = _load_latest_provenance_map(settings.provenance_log_path)
@@ -2857,7 +2943,7 @@ async def get_catalog_vulnerabilities(
             else 100.0
         ),
     }
-    return {
+    result = {
         "cvss_fail_threshold": settings.cvss_fail_threshold,
         "ecosystem_filter": ",".join(sorted(eco_filters)) if eco_filters else "all",
         "component_filter": ",".join(comp_filters) if comp_filters else "all",
@@ -2867,6 +2953,10 @@ async def get_catalog_vulnerabilities(
         "latest_tags": latest_tags,
         "history": history,
     }
+    if len(_CATALOG_VULN_CACHE) >= _CATALOG_VULN_CACHE_MAX_ENTRIES:
+        _CATALOG_VULN_CACHE.clear()
+    _CATALOG_VULN_CACHE[cache_key] = (time.monotonic(), result)
+    return result
 
 
 @app.get("/catalog/crypto-risk")
@@ -2931,6 +3021,7 @@ async def get_catalog_advisories(
         components=component,
         verify_signatures=False,
     )
+    bounded_limit = max(1, min(limit, 500))
     advisories = build_vulnerability_advisories(
         quarantined=vuln_data["quarantined"],
         vulnerable_components=vuln_data["components"],
@@ -2938,7 +3029,7 @@ async def get_catalog_advisories(
         component_filter=component,
         min_cvss=min_cvss,
         since_hours=since_hours,
-        limit=limit,
+        limit=bounded_limit,
     )
     return {
         "cvss_fail_threshold": settings.cvss_fail_threshold,
@@ -2964,13 +3055,14 @@ async def get_catalog_advisories_rss(
         components=component,
         verify_signatures=False,
     )
+    bounded_limit = max(1, min(limit, 500))
     advisories = build_vulnerability_advisories(
         quarantined=vuln_data["quarantined"],
         vulnerable_components=vuln_data["components"],
         ecosystem=ecosystem,
         component_filter=component,
         min_cvss=min_cvss,
-        limit=limit,
+        limit=bounded_limit,
     )
     rss_xml = render_advisories_rss(advisories, base_url=str(request.base_url).rstrip("/"))
     return PlainTextResponse(content=rss_xml, media_type="application/rss+xml; charset=utf-8")
@@ -4942,6 +5034,8 @@ async def fetch_upstream_homebrew_bottle(
 ) -> bool:
     """Stream a Homebrew bottle blob/manifest from GHCR (with RFC 6750 Bearer auth)."""
     url, repo_scope = _build_homebrew_upstream_bottle_url(upstream_base_url, bottle_rel_path)
+    base_host = (urlparse(upstream_base_url).hostname or "").lower().rstrip(".")
+    configured = {base_host} if base_host else set()
     headers = {
         "Accept": (
             "application/vnd.oci.image.index.v1+json, "
@@ -4950,9 +5044,11 @@ async def fetch_upstream_homebrew_bottle(
         )
     }
     dest_file.parent.mkdir(parents=True, exist_ok=True)
-    async with httpx.AsyncClient(follow_redirects=True, timeout=120.0) as client:
+    async with httpx.AsyncClient(follow_redirects=False, timeout=120.0) as client:
         for attempt in range(2):
-            async with client.stream("GET", url, headers=headers) as resp:
+            async with ssrf_safe_stream(
+                client, url, headers=headers, configured_hosts=configured
+            ) as resp:
                 if resp.status_code == 401 and attempt == 0:
                     www_auth = resp.headers.get("www-authenticate", "")
                     origin = upstream_base_url.split("/v2/", 1)[0]
@@ -5036,6 +5132,38 @@ async def serve_homebrew_api(
         raise HTTPException(status_code=404, detail=f"Homebrew API document not found: {api_path}")
 
 
+def _verify_homebrew_bottle_integrity(
+    base_file: Path,
+    requested_file: Path,
+    settings: Settings,
+) -> None:
+    """Re-verify detached GPG (and ML-DSA-65 when enabled) signatures before serving a cached Homebrew bottle."""
+    if requested_file.name.endswith(".mldsa65") and settings.pqc_signing_enabled:
+        target_for_sig = requested_file.with_name(requested_file.name[: -len(".mldsa65")])
+        if not verify_artifact_mldsa65(target_for_sig, requested_file, settings.mldsa_public_key_path):
+            raise HTTPException(
+                status_code=403,
+                detail="Integrity violation: Homebrew bottle lacks a valid Trusted OSS ML-DSA-65 PQC signature",
+            )
+        return
+
+    base_sig = base_file.with_name(f"{base_file.name}.asc")
+    if not verify_artifact_signature(base_file, base_sig, settings.gnupghome):
+        raise HTTPException(
+            status_code=403,
+            detail="Integrity violation: Homebrew bottle lacks a valid Trusted OSS GPG signature",
+        )
+    if settings.pqc_signing_enabled:
+        base_pqc = base_file.with_name(f"{base_file.name}.mldsa65")
+        if base_pqc.is_file() and not verify_artifact_mldsa65(
+            base_file, base_pqc, settings.mldsa_public_key_path
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="Integrity violation: Homebrew bottle lacks a valid Trusted OSS ML-DSA-65 PQC signature",
+            )
+
+
 @app.api_route("/homebrew/bottles/{bottle_path:path}", methods=["GET", "HEAD"])
 async def serve_homebrew_bottle(
     bottle_path: str,
@@ -5051,6 +5179,7 @@ async def serve_homebrew_bottle(
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if requested_file.is_file():
+        _verify_homebrew_bottle_integrity(base_file, requested_file, settings)
         if not sidecar_suffix:
             _record_artifact_requested(settings, "homebrew", base_rel_path, "HIT")
         media = "application/vnd.cyclonedx+json" if sidecar_suffix.endswith(".cdx.json") else "application/octet-stream"
@@ -5072,6 +5201,7 @@ async def serve_homebrew_bottle(
     lock = _get_artifact_lock(request.app, f"homebrew-bottle:{base_rel_path}")
     async with lock:
         if base_file.is_file():
+            _verify_homebrew_bottle_integrity(base_file, base_file, settings)
             _record_artifact_requested(settings, "homebrew", base_rel_path, "HIT")
             return FileResponse(
                 base_file,

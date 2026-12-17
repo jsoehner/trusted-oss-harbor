@@ -8,6 +8,8 @@ and unit-test environments.
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
 import json
 import logging
 import uuid
@@ -156,12 +158,44 @@ class ValkeyJobBus(BaseJobBus):
     RECENT_KEY = "trusted_oss:jobs:recent"
     JOB_KEY_PREFIX = "trusted_oss:job:"
     JOB_TTL_SECONDS = 86400
+    ALLOWED_JOB_TYPES = frozenset(
+        {"remediate", "warm", "backfill_boms", "backfill_scan_reports", "gc"}
+    )
 
-    def __init__(self, bus_url: str) -> None:
+    def __init__(
+        self,
+        bus_url: str,
+        *,
+        password: str = "",
+        signing_key: str = "",
+    ) -> None:
         import redis.asyncio as aioredis
 
         self._url = bus_url
-        self._client = aioredis.from_url(bus_url, decode_responses=True)
+        self._signing_key: bytes | None = (
+            signing_key.encode("utf-8") if signing_key else None
+        )
+        self._client = aioredis.from_url(
+            bus_url,
+            password=password or None,
+            decode_responses=True,
+        )
+
+    def _sign_envelope(self, job_id: str, job_type: str, payload_json: str) -> str:
+        if not self._signing_key:
+            return ""
+        msg = f"{job_id}:{job_type}:{payload_json}".encode("utf-8")
+        return hmac.new(self._signing_key, msg, hashlib.sha256).hexdigest()
+
+    def _verify_envelope(
+        self, job_id: str, job_type: str, payload_json: str, signature: str
+    ) -> bool:
+        if not self._signing_key:
+            return True
+        if not signature:
+            return False
+        expected = self._sign_envelope(job_id, job_type, payload_json)
+        return hmac.compare_digest(expected, signature)
 
     async def _save_job(self, record: dict[str, Any]) -> None:
         key = f"{self.JOB_KEY_PREFIX}{record['job_id']}"
@@ -183,10 +217,15 @@ class ValkeyJobBus(BaseJobBus):
         await self._save_job(record)
         await self._client.lpush(self.RECENT_KEY, job_id)
         await self._client.ltrim(self.RECENT_KEY, 0, 199)
-        await self._client.xadd(
-            self.STREAM_KEY,
-            {"job_id": job_id, "job_type": job_type, "payload": json.dumps(payload)},
-        )
+        payload_json = json.dumps(payload, sort_keys=True)
+        stream_fields: dict[str, str] = {
+            "job_id": job_id,
+            "job_type": job_type,
+            "payload": payload_json,
+        }
+        if self._signing_key:
+            stream_fields["sig"] = self._sign_envelope(job_id, job_type, payload_json)
+        await self._client.xadd(self.STREAM_KEY, stream_fields)
         logger.info("[BUS] ENQUEUED backend=valkey job_id=%s type=%s", job_id, job_type)
         return record
 
@@ -235,14 +274,44 @@ class ValkeyJobBus(BaseJobBus):
 
         async def _execute(msg_id: str, fields: dict[str, str]) -> None:
             job_id = fields.get("job_id", "")
+            job_type = fields.get("job_type", "unknown")
+            payload_json = fields.get("payload", "{}")
+            sig = fields.get("sig", "")
             async with sem:
+                if not self._verify_envelope(job_id, job_type, payload_json, sig):
+                    logger.error(
+                        "[BUS] SECURITY: Rejected unsigned/forged job on stream msg_id=%s job_id=%s type=%s",
+                        msg_id,
+                        job_id,
+                        job_type,
+                    )
+                    if job_id:
+                        await self.update_job(
+                            job_id, status="failed", error="Rejected: invalid bus job signature"
+                        )
+                    await self._client.xack(self.STREAM_KEY, self.GROUP_NAME, msg_id)
+                    return
+
+                if job_type not in self.ALLOWED_JOB_TYPES:
+                    logger.error(
+                        "[BUS] SECURITY: Rejected disallowed job_type=%r msg_id=%s",
+                        job_type,
+                        msg_id,
+                    )
+                    await self._client.xack(self.STREAM_KEY, self.GROUP_NAME, msg_id)
+                    return
+
                 job = await self.get_job(job_id) if job_id else None
                 if job is None:
                     job = {
                         "job_id": job_id or msg_id,
-                        "job_type": fields.get("job_type", "unknown"),
-                        "payload": json.loads(fields.get("payload", "{}")),
+                        "job_type": job_type,
+                        "payload": json.loads(payload_json),
                     }
+                else:
+                    # Ensure we execute the HMAC-verified payload/type from the stream envelope
+                    job["job_type"] = job_type
+                    job["payload"] = json.loads(payload_json)
                 await self.update_job(job["job_id"], status="running")
                 try:
                     result = await handler(job)
@@ -293,8 +362,17 @@ class ValkeyJobBus(BaseJobBus):
         await self._client.aclose()
 
 
-def create_job_bus(bus_url: str) -> BaseJobBus:
+def create_job_bus(
+    bus_url: str,
+    *,
+    password: str = "",
+    signing_key: str = "",
+) -> BaseJobBus:
     """Create a Valkey/Redis Streams bus when BUS_URL is set, else an in-memory bus."""
     if bus_url.strip():
-        return ValkeyJobBus(bus_url.strip())
+        return ValkeyJobBus(
+            bus_url.strip(),
+            password=password,
+            signing_key=signing_key,
+        )
     return InMemoryJobBus()

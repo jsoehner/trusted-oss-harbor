@@ -18,6 +18,7 @@ import httpx
 
 from app.activity import append_activity_event
 from app.config import Settings
+from app.http_security import ssrf_safe_get
 from app.storage import normalize_pypi_name, resolve_safe_relative_path
 from app.virtual_repo import extract_package_coordinates
 
@@ -69,11 +70,22 @@ async def fetch_upstream_maven_versions(
     """Fetch candidate versions from upstream Maven metadata, ordered newest-first."""
     group_path = group_id.replace(".", "/")
     versions: list[str] = []
-    async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
+    from urllib.parse import urlparse
+
+    configured_hosts = {
+        (urlparse(u).hostname or "").lower().rstrip(".")
+        for u in upstream_urls
+        if urlparse(u).hostname
+    }
+    async with httpx.AsyncClient(follow_redirects=False, timeout=20.0) as client:
         for base_url in upstream_urls:
             meta_url = f"{base_url.rstrip('/')}/{group_path}/{artifact_id}/maven-metadata.xml"
             try:
-                resp = await client.get(meta_url)
+                resp = await ssrf_safe_get(
+                    client,
+                    meta_url,
+                    configured_hosts=configured_hosts,
+                )
                 if resp.status_code != 200:
                     continue
                 root = ET.fromstring(resp.text)

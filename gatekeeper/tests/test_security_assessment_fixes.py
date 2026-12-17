@@ -207,8 +207,14 @@ def test_http_security_controls_upload_cap_auth_traversal_and_hmac(tmp_path: Pat
     ).hexdigest()
     assert rec["attestation_hmac"] == expected_hmac
 
-    # 4. /audit/provenance supports pagination
-    prov_resp = client.get("/audit/provenance", params={"limit": 1, "offset": 0})
+    # 4. /audit/provenance requires admin token and supports pagination
+    prov_unauth = client.get("/audit/provenance", params={"limit": 1, "offset": 0})
+    assert prov_unauth.status_code == 403
+    prov_resp = client.get(
+        "/audit/provenance",
+        headers={"X-Gatekeeper-Token": "test-secret-token-9999"},
+        params={"limit": 1, "offset": 0},
+    )
     assert prov_resp.status_code == 200
     assert prov_resp.json()["count"] == 1
     assert prov_resp.json()["total"] >= 1

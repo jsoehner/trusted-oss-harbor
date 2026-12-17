@@ -55,6 +55,7 @@ class Settings(BaseSettings):
     )
     gpg_key_id: str = Field(default="", alias="GPG_KEY_ID")
     gpg_passphrase: str = Field(default="", alias="GPG_PASSPHRASE")
+    gpg_allow_autogen: bool = Field(default=True, alias="GPG_ALLOW_AUTOGEN")
     cosign_private_key_path: Path = Field(
         default=Path("/home/jsoehner/trusted-oss-data/keys/cosign/cosign.key"),
         alias="COSIGN_PRIVATE_KEY_PATH",
@@ -70,7 +71,7 @@ class Settings(BaseSettings):
     max_artifact_bytes: int = Field(
         default=250 * 1024 * 1024, alias="MAX_ARTIFACT_BYTES"
     )
-    trivy_required: bool = Field(default=False, alias="TRIVY_REQUIRED")
+    trivy_required: bool = Field(default=True, alias="TRIVY_REQUIRED")
     allow_simulated_cvss: bool = Field(default=False, alias="ALLOW_SIMULATED_CVSS")
     pqc_signing_enabled: bool = Field(default=True, alias="PQC_SIGNING_ENABLED")
     bom_generation_enabled: bool = Field(default=True, alias="BOM_GENERATION_ENABLED")
@@ -142,6 +143,8 @@ class Settings(BaseSettings):
     )
     gatekeeper_role: str = Field(default="all", alias="GATEKEEPER_ROLE")
     bus_url: str = Field(default="", alias="BUS_URL")
+    bus_password: str = Field(default="", alias="BUS_PASSWORD")
+    bus_signing_key: str = Field(default="", alias="BUS_SIGNING_KEY")
     engine_max_concurrency: int = Field(default=2, alias="ENGINE_MAX_CONCURRENCY")
     trusted_sources: list[str] = Field(
         default=["cgr.dev", "docker.io", "ghcr.io", "quay.io"],

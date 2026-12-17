@@ -38,7 +38,11 @@ async def run_engine() -> None:
     app.state.settings = settings
     initialize_storage_and_keys(settings)
 
-    bus = create_job_bus(settings.bus_url)
+    bus = create_job_bus(
+        settings.bus_url,
+        password=settings.bus_password,
+        signing_key=settings.bus_signing_key or settings.gatekeeper_admin_token,
+    )
     app.state.job_bus = bus
     consumer_name = os.getenv("HOSTNAME", "oss-engine-1")
 

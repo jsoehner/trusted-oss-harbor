@@ -1,10 +1,14 @@
 services:
+  # Single-container NAS appliance (runs internal nginx appliance-gateway.conf on :8080,
+  # uvicorn gatekeeper on 127.0.0.1:8000, and clamd via supervisord).
+  # For multi-container role separation with authenticated Valkey bus, use root docker-compose.yml.
   trusted-oss-gatekeeper:
-    image: ghcr.io/jsoehner/trusted-oss-gatekeeper:latest
+    image: ghcr.io/jsoehner/trusted-oss-gatekeeper:${GATEKEEPER_IMAGE_TAG:-1.7.0}
     container_name: trusted-oss-gatekeeper
     restart: unless-stopped
     ports:
-      - "8080:8080"
+      # Bind to LAN/VLAN interface IP in production (override TRUENAS_BIND_IP in .env)
+      - "${TRUENAS_BIND_IP:-127.0.0.1}:8080:8080"
     volumes:
       - /mnt/Pool1/trusted-oss-data:/data
     deploy:
@@ -13,6 +17,10 @@ services:
           cpus: "1.5"
           memory: 2560M
     environment:
+      - GATEKEEPER_ROLE=all
+      - GATEKEEPER_ADMIN_TOKEN=${GATEKEEPER_ADMIN_TOKEN:?GATEKEEPER_ADMIN_TOKEN must be set}
+      - TRIVY_REQUIRED=${TRIVY_REQUIRED:-true}
+      - GPG_ALLOW_AUTOGEN=${GPG_ALLOW_AUTOGEN:-false}
       - CVSS_FAIL_THRESHOLD=7.0
       - AUTO_PROMOTE_CLEAN_ARTIFACTS=true
       - UPSTREAM_MAVEN_URL=https://maven-central.storage-download.googleapis.com/maven2,https://repo.maven.apache.org/maven2,https://repo.spring.io/milestone
