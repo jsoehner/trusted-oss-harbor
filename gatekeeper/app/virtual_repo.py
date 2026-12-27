@@ -59,12 +59,18 @@ class _Pep503LinkParser(HTMLParser):
                     if part.startswith("sha256="):
                         sha256 = part.split("=", 1)[1]
             if filename:
+                yank_val = (
+                    (self._current_attrs["data-yanked"] or "Yanked upstream")
+                    if "data-yanked" in self._current_attrs
+                    else ""
+                )
                 self.links.append(
                     {
                         "filename": filename,
                         "url": full_url,
                         "sha256": sha256,
                         "requires_python": self._current_attrs.get("data-requires-python", ""),
+                        "yanked": yank_val,
                     }
                 )
             self._current_href = None
@@ -152,6 +158,13 @@ async def fetch_upstream_pypi_distributions(
                         furl = urljoin(str(resp.url), f.get("url", ""))
                         sha256 = (f.get("hashes") or {}).get("sha256", "")
                         req_py = f.get("requires-python") or ""
+                        raw_yanked = f.get("yanked")
+                        if raw_yanked is True:
+                            yank_val = "Yanked upstream"
+                        elif isinstance(raw_yanked, str) and raw_yanked.strip():
+                            yank_val = raw_yanked.strip()
+                        else:
+                            yank_val = ""
                         if fname and furl:
                             files.append(
                                 {
@@ -159,6 +172,7 @@ async def fetch_upstream_pypi_distributions(
                                     "url": furl,
                                     "sha256": sha256,
                                     "requires_python": str(req_py),
+                                    "yanked": yank_val,
                                 }
                             )
                     if files:
@@ -177,9 +191,13 @@ def render_virtual_pep503_index(
     norm_pkg: str,
     distributions: list[dict[str, str]],
     package_route_prefix: str = "/pypi/virtual/packages",
+    quarantined_reasons: dict[str, str] | None = None,
+    quarantined_versions: dict[str, str] | None = None,
 ) -> str:
-    """Render a PEP 503 Simple HTML page rewriting upstream links to the local virtual repo."""
+    """Render a PEP 503 Simple HTML page rewriting upstream links and PEP 592 yanking quarantined artifacts."""
     safe_pkg = html.escape(norm_pkg)
+    q_files = quarantined_reasons or {}
+    q_vers = quarantined_versions or {}
     links: list[str] = []
     for dist in distributions:
         fname = dist["filename"]
@@ -188,8 +206,16 @@ def render_virtual_pep503_index(
         frag = f"#sha256={html.escape(sha256)}" if sha256 else ""
         req_py = dist.get("requires_python", "")
         req_attr = f' data-requires-python="{html.escape(req_py)}"' if req_py else ""
+        yank_reason = q_files.get(fname, "")
+        if not yank_reason and q_vers:
+            _, dist_ver = extract_package_coordinates("pypi", f"{norm_pkg}/{fname}")
+            if dist_ver:
+                yank_reason = q_vers.get(dist_ver, "")
+        if not yank_reason:
+            yank_reason = dist.get("yanked", "")
+        yank_attr = f' data-yanked="{html.escape(yank_reason)}"' if yank_reason else ""
         href = f"{package_route_prefix.rstrip('/')}/{safe_pkg}/{safe_fname}{frag}"
-        links.append(f'    <a href="{href}"{req_attr}>{safe_fname}</a><br/>')
+        links.append(f'    <a href="{href}"{req_attr}{yank_attr}>{safe_fname}</a><br/>')
 
     body = "\n".join(links)
     return (

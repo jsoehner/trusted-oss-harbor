@@ -93,6 +93,7 @@ from app.remediation import (
     load_quarantined_components,
     quarantine_artifact_with_sidecars,
     record_component_access,
+    restore_quarantined_artifact_with_sidecars,
     update_latest_tag,
     version_sort_key,
 )
@@ -472,14 +473,32 @@ async def handle_engine_job(
     payload = job.get("payload") or {}
     if job_type == "remediate":
         only_unscanned = bool(payload.get("only_unscanned", False))
+        reevaluate_quarantine = bool(payload.get("reevaluate_quarantine", False))
+        ecosystems = _parse_ecosystem_filter(payload.get("ecosystem"))
+        comp_filters = _parse_component_filter(payload.get("components"))
+        reeval_res = (
+            await reevaluate_quarantined_components(
+                settings=settings,
+                app_instance=app_instance,
+                ecosystems=ecosystems,
+                comp_filters=comp_filters,
+            )
+            if reevaluate_quarantine
+            else None
+        )
         res = await remediate_vulnerable_components(
             settings=settings,
             app_instance=app_instance,
-            ecosystems=_parse_ecosystem_filter(payload.get("ecosystem")),
-            comp_filters=_parse_component_filter(payload.get("components")),
+            ecosystems=ecosystems,
+            comp_filters=comp_filters,
             concurrency=payload.get("concurrency"),
             only_unscanned=only_unscanned,
         )
+        if reeval_res is not None:
+            res["quarantine_reevaluation"] = reeval_res
+            res["restored_count"] = reeval_res["restored_count"]
+            res["restored"] = reeval_res["restored"]
+        restored_note = f" restored={reeval_res['restored_count']}" if reeval_res is not None else ""
         append_activity_event(
             settings.activity_log_path,
             source="engine",
@@ -487,7 +506,7 @@ async def handle_engine_job(
             ecosystem=str(payload.get("ecosystem") or "all"),
             details=(
                 f"scanned={res['scanned']} clean={res['clean_count']} "
-                f"quarantined={res['quarantined_count']} upgraded={res['upgraded_count']}"
+                f"quarantined={res['quarantined_count']} upgraded={res['upgraded_count']}{restored_note}"
             ),
         )
         return res
@@ -3716,6 +3735,255 @@ async def remediate_vulnerable_components(
     }
 
 
+def _load_quarantined_pypi_yank_maps(
+    settings: Settings,
+    norm_pkg: str,
+) -> tuple[dict[str, str], dict[str, str]]:
+    """Build (filename -> yank_reason, version -> yank_reason) maps for quarantined PyPI artifacts."""
+    q_files: dict[str, str] = {}
+    q_versions: dict[str, str] = {}
+    q_root = settings.quarantine_dir / "cve-quarantined" / "pypi"
+    if not q_root.is_dir():
+        return q_files, q_versions
+    try:
+        q_pkg_dir = resolve_safe_relative_path(q_root, norm_pkg)
+    except ValueError:
+        return q_files, q_versions
+    if not q_pkg_dir.is_dir():
+        return q_files, q_versions
+
+    for meta_file in sorted(q_pkg_dir.glob("*.quarantine.json")):
+        if meta_file.is_symlink() or not meta_file.is_file():
+            continue
+        try:
+            meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        fname = meta_file.name[: -len(".quarantine.json")]
+        max_cvss = float(meta.get("max_cvss", 0.0) or 0.0)
+        cve_ids = [str(c).strip() for c in (meta.get("cve_ids") or []) if str(c).strip()]
+        ver = str(meta.get("version", "")).strip()
+        parts = [f"CVSS {max_cvss:.1f}"]
+        if cve_ids:
+            shown = ", ".join(cve_ids[:3])
+            if len(cve_ids) > 3:
+                shown += f" +{len(cve_ids) - 3} more"
+            parts.append(shown)
+        reason = f"Quarantined by Trusted OSS Gatekeeper ({'; '.join(parts)})"
+        q_files[fname] = reason
+        if ver:
+            q_versions[ver] = reason
+    return q_files, q_versions
+
+
+async def reevaluate_quarantined_components(
+    settings: Settings,
+    app_instance: FastAPI,
+    ecosystems: set[str] | None = None,
+    comp_filters: list[str] | None = None,
+) -> dict[str, Any]:
+    """Re-run fail-closed security gates on quarantined artifacts and restore clean false positives."""
+    import app.scanner as scanner_mod
+
+    eco_roots: dict[str, Path] = {
+        "pypi": settings.trusted_pypi_dir,
+        "maven": settings.trusted_maven_dir,
+        "oci": settings.oss_data_root / "harbor" / "registry",
+        "homebrew": settings.trusted_homebrew_bottles_dir,
+    }
+    active_ecosystems = ecosystems or set(eco_roots.keys())
+    c_filters = [f.lower() for f in (comp_filters or []) if f]
+    mode = (settings.cve_scanner_mode or "auto").lower()
+
+    reevaluated = 0
+    restored: list[dict[str, Any]] = []
+    still_quarantined: list[dict[str, Any]] = []
+
+    for eco, trusted_root in eco_roots.items():
+        if eco not in active_ecosystems:
+            continue
+        q_eco_root = settings.quarantine_dir / "cve-quarantined" / eco
+        if not q_eco_root.is_dir():
+            continue
+        for meta_file in sorted(q_eco_root.rglob("*.quarantine.json")):
+            if meta_file.is_symlink() or not meta_file.is_file():
+                continue
+            try:
+                meta = json.loads(meta_file.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(meta, dict):
+                continue
+
+            q_art_path = meta_file.with_name(meta_file.name[: -len(".quarantine.json")])
+            if q_art_path.is_symlink() or not q_art_path.is_file():
+                continue
+
+            rel_path = q_art_path.relative_to(q_eco_root).as_posix()
+            component = str(meta.get("component") or "").strip()
+            version = str(meta.get("version") or "").strip()
+            if c_filters and not any(
+                f in component.lower() or f in rel_path.lower() for f in c_filters
+            ):
+                continue
+
+            reevaluated += 1
+            av_ok, av_status = await scanner_mod.scan_with_clamd_instream(
+                q_art_path,
+                settings.clamav_host,
+                settings.clamav_port,
+                required=settings.clamav_required,
+            )
+            if not av_ok:
+                still_quarantined.append(
+                    {
+                        "ecosystem": eco,
+                        "component": component,
+                        "version": version,
+                        "artifact": rel_path,
+                        "max_cvss": 10.0,
+                        "cve_ids": ["MALWARE-CLAMAV"],
+                        "reason": f"Antivirus gate rejected: {av_status}",
+                    }
+                )
+                continue
+
+            max_cvss = 0.0
+            cve_ids: list[str] = []
+            cve_status = "OSV_SKIPPED"
+            root_osv_checked = False
+            if (
+                mode in {"auto", "osv", "both"}
+                and eco in {"maven", "pypi"}
+                and component
+                and version not in {"", "unknown", "latest"}
+            ):
+                ran_osv, o_cvss, o_ids, o_status = await scanner_mod.query_osv_vulnerabilities(
+                    eco, component, version
+                )
+                root_osv_checked = True
+                if ran_osv:
+                    max_cvss = max(max_cvss, o_cvss)
+                    cve_ids = sorted(set(cve_ids + o_ids))
+                    cve_status = o_status
+
+            sbom_path = q_art_path.with_name(f"{q_art_path.name}.sbom.cdx.json")
+            sbom_purls = (
+                extract_sbom_purls(sbom_path)
+                if settings.sbom_drift_scan_enabled and sbom_path.is_file()
+                else []
+            )
+            batch_purls = (
+                sbom_purls[1:]
+                if (root_osv_checked and len(sbom_purls) > 1)
+                else ([] if root_osv_checked else sbom_purls)
+            )
+            if mode in {"auto", "osv", "both"} and batch_purls:
+                ran_sbom_osv, b_cvss, b_ids, _, b_status = await scanner_mod.query_osv_batch_purls(
+                    batch_purls
+                )
+                if ran_sbom_osv:
+                    max_cvss = max(max_cvss, b_cvss)
+                    cve_ids = sorted(set(cve_ids + b_ids))
+                    cve_status = (
+                        b_status if cve_status == "OSV_SKIPPED" else f"{cve_status}+{b_status}"
+                    )
+
+            if mode in {"trivy", "both"}:
+                if settings.sbom_drift_scan_enabled and sbom_path.is_file():
+                    ran_trivy, t_cvss, t_ids, _, t_status = await scanner_mod.scan_sbom_with_trivy(
+                        sbom_path
+                    )
+                    if ran_trivy:
+                        max_cvss = max(max_cvss, t_cvss)
+                        cve_ids = sorted(set(cve_ids + t_ids))
+                        cve_status = f"{cve_status}+{t_status}"
+                else:
+                    ran_trivy, t_cvss, t_ids, t_status = await scanner_mod.scan_with_trivy(q_art_path)
+                    if ran_trivy:
+                        max_cvss = max(max_cvss, t_cvss)
+                        cve_ids = sorted(set(cve_ids + t_ids))
+                        cve_status = f"{cve_status}+{t_status}"
+
+            if max_cvss < settings.cvss_fail_threshold and not cve_ids:
+                dest_base = restore_quarantined_artifact_with_sidecars(
+                    q_art_path, q_eco_root, trusted_root
+                )
+                digests = await asyncio.to_thread(compute_digests, dest_base)
+                cve_msg = (
+                    f"CLEAN (max CVSS {max_cvss:.1f} < {settings.cvss_fail_threshold:.1f}) [{cve_status}]"
+                )
+                pqc_file = (
+                    f"{rel_path}.mldsa65"
+                    if dest_base.with_name(f"{dest_base.name}.mldsa65").exists()
+                    else ""
+                )
+                append_provenance_record(
+                    provenance_log_path=settings.provenance_log_path,
+                    ecosystem=eco,
+                    artifact_rel_path=rel_path,
+                    sha256=digests.sha256,
+                    sha384=digests.sha384,
+                    sha512=digests.sha512,
+                    clamav_status=av_status,
+                    cve_status=cve_msg,
+                    signature_file=f"{rel_path}.asc",
+                    signature_file_mldsa=pqc_file,
+                    hmac_key=_get_provenance_hmac_key(settings),
+                    max_cvss=max_cvss,
+                    cve_ids=cve_ids,
+                    scan_report_file=(
+                        f"{rel_path}{SCAN_REPORT_SUFFIX}"
+                        if settings.scan_report_enabled
+                        else ""
+                    ),
+                )
+                if eco in {"pypi", "maven"} and component and version:
+                    existing_tag = load_latest_tags(settings).get(f"{eco}:{component}") or {}
+                    cur_ver = str(existing_tag.get("latest_version", "")).strip()
+                    if not cur_ver or version_sort_key(version) > version_sort_key(cur_ver):
+                        update_latest_tag(settings, eco, component, version, rel_path)
+                append_activity_event(
+                    settings.activity_log_path,
+                    source="remediation",
+                    event="UNQUARANTINED",
+                    ecosystem=eco,
+                    component=component,
+                    version=version,
+                    details=f"restored={rel_path} max_cvss={max_cvss:.1f} status={cve_status}",
+                )
+                restored.append(
+                    {
+                        "ecosystem": eco,
+                        "component": component,
+                        "version": version,
+                        "artifact": rel_path,
+                    }
+                )
+            else:
+                still_quarantined.append(
+                    {
+                        "ecosystem": eco,
+                        "component": component,
+                        "version": version,
+                        "artifact": rel_path,
+                        "max_cvss": max_cvss,
+                        "cve_ids": cve_ids,
+                        "reason": cve_status,
+                    }
+                )
+
+    return {
+        "reevaluated": reevaluated,
+        "restored_count": len(restored),
+        "still_quarantined_count": len(still_quarantined),
+        "restored": restored,
+        "still_quarantined": still_quarantined,
+    }
+
+
 @app.post("/catalog/remediate")
 async def remediate_catalog_endpoint(
     request: Request,
@@ -3724,6 +3992,7 @@ async def remediate_catalog_endpoint(
     components: str | None = None,
     concurrency: int | None = None,
     only_unscanned: bool = False,
+    reevaluate_quarantine: bool = False,
     wait: bool | None = None,
     x_gatekeeper_token: Annotated[str | None, Header()] = None,
 ) -> Any:
@@ -3739,12 +4008,23 @@ async def remediate_catalog_endpoint(
                 "components": components,
                 "concurrency": concurrency,
                 "only_unscanned": only_unscanned,
+                "reevaluate_quarantine": reevaluate_quarantine,
             },
         )
         return JSONResponse(status_code=202, content=job)
 
     ecosystems = _parse_ecosystem_filter(ecosystem)
     comp_filters = _parse_component_filter(components)
+    reeval_res = (
+        await reevaluate_quarantined_components(
+            settings=settings,
+            app_instance=request.app,
+            ecosystems=ecosystems,
+            comp_filters=comp_filters,
+        )
+        if reevaluate_quarantine
+        else None
+    )
     res = await remediate_vulnerable_components(
         settings=settings,
         app_instance=request.app,
@@ -3753,6 +4033,11 @@ async def remediate_catalog_endpoint(
         concurrency=concurrency,
         only_unscanned=only_unscanned,
     )
+    if reeval_res is not None:
+        res["quarantine_reevaluation"] = reeval_res
+        res["restored_count"] = reeval_res["restored_count"]
+        res["restored"] = reeval_res["restored"]
+    restored_note = f" restored={reeval_res['restored_count']}" if reeval_res is not None else ""
     append_activity_event(
         settings.activity_log_path,
         source="api",
@@ -3760,7 +4045,7 @@ async def remediate_catalog_endpoint(
         ecosystem=ecosystem or "all",
         details=(
             f"scanned={res['scanned']} clean={res['clean_count']} "
-            f"quarantined={res['quarantined_count']} upgraded={res['upgraded_count']}"
+            f"quarantined={res['quarantined_count']} upgraded={res['upgraded_count']}{restored_note}"
         ),
     )
     return res
@@ -4101,8 +4386,13 @@ async def _serve_pypi_simple_index(
             _get_pypi_upstream_map(request.app)[norm_pkg] = {
                 d["filename"]: d["url"] for d in dists
             }
+            q_files, q_versions = _load_quarantined_pypi_yank_maps(settings, norm_pkg)
             virtual_html = render_virtual_pep503_index(
-                norm_pkg, dists, package_route_prefix=package_route_prefix
+                norm_pkg,
+                dists,
+                package_route_prefix=package_route_prefix,
+                quarantined_reasons=q_files,
+                quarantined_versions=q_versions,
             )
             return HTMLResponse(content=virtual_html, headers={"X-Cache-Status": "VIRTUAL"})
         if force_virtual and not has_local_signed:

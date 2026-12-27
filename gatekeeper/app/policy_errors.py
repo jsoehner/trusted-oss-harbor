@@ -183,6 +183,7 @@ def find_newest_clean_cached_upgrade(
                     not path.is_file()
                     or path.is_symlink()
                     or path.name == "latest.json"
+                    or path.name.endswith(".egg")
                     or path.name.endswith(_SIDECAR_SUFFIXES)
                 ):
                     continue

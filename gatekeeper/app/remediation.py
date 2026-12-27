@@ -141,6 +141,33 @@ def quarantine_artifact_with_sidecars(
     return dest_base
 
 
+def restore_quarantined_artifact_with_sidecars(
+    quarantined_artifact_path: Path,
+    quarantine_eco_root: Path,
+    trusted_root_dir: Path,
+) -> Path:
+    """Move a re-evaluated clean artifact and its sidecars back into trusted storage."""
+    rel = quarantined_artifact_path.relative_to(quarantine_eco_root).as_posix()
+    dest_base = resolve_safe_relative_path(trusted_root_dir, rel)
+    dest_base.parent.mkdir(parents=True, exist_ok=True)
+
+    for suffix in _ARTIFACT_SIDECARS:
+        src = (
+            quarantined_artifact_path
+            if not suffix
+            else quarantined_artifact_path.with_name(f"{quarantined_artifact_path.name}{suffix}")
+        )
+        dst = dest_base if not suffix else dest_base.with_name(f"{dest_base.name}{suffix}")
+        if src.exists() and not src.is_symlink():
+            shutil.move(str(src), str(dst))
+
+    meta_file = quarantined_artifact_path.with_name(
+        f"{quarantined_artifact_path.name}.quarantine.json"
+    )
+    meta_file.unlink(missing_ok=True)
+    return dest_base
+
+
 def load_quarantined_components(quarantine_root: Path) -> list[dict[str, Any]]:
     """Load metadata for all CVE-quarantined artifacts."""
     q_dir = quarantine_root / "cve-quarantined"

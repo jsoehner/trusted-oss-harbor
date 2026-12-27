@@ -435,12 +435,33 @@ def _parse_osv_vuln_record(vuln: dict[str, Any], affected_purl: str = "") -> dic
     }
 
 
+_UNPINNED_PURL_VERSIONS = {"", "unknown", "latest", "n/a", "none"}
+
+
+def is_versioned_purl(purl: str) -> bool:
+    """Return True only if purl carries a concrete pinned version (not unversioned/placeholder)."""
+    raw = (purl or "").strip()
+    if not raw.startswith("pkg:"):
+        return False
+    base = raw.split("#", 1)[0].split("?", 1)[0]
+    if "@" not in base:
+        return False
+    version = base.rsplit("@", 1)[1].strip()
+    if version.lower() in _UNPINNED_PURL_VERSIONS:
+        return False
+    if "${" in version or "}" in version:
+        return False
+    return True
+
+
 async def query_osv_batch_purls(
     purls: list[str],
     chunk_size: int = 100,
 ) -> tuple[bool, float, list[str], list[dict[str, Any]], str]:
-    """Query OSV.dev /v1/querybatch for a list of SBOM PURLs and hydrate full vulnerability metadata."""
-    clean_purls = list(dict.fromkeys(p.strip() for p in purls if p and p.strip()))
+    """Query OSV.dev /v1/querybatch for versioned SBOM PURLs and hydrate full vulnerability metadata."""
+    clean_purls = list(
+        dict.fromkeys(p.strip() for p in purls if p and p.strip() and is_versioned_purl(p))
+    )
     if not clean_purls:
         return False, 0.0, [], [], "OSV_BATCH_SKIPPED"
 
